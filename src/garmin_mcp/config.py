@@ -6,6 +6,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from garmin_mcp.providers.personal_api import BASE_URL_COM, resolve_personal_api_base_url
+
 ACCOUNT_GLOBAL = "global"
 ACCOUNT_CN = "cn"
 KNOWN_ACCOUNTS = (ACCOUNT_GLOBAL, ACCOUNT_CN)
@@ -45,6 +47,8 @@ class AccountConfig:
 @dataclass
 class Settings:
     personal_api_key: str | None = field(default=None, repr=False)
+    personal_api_region: str = "com"
+    personal_api_base_url: str = BASE_URL_COM
     cn_email: str | None = field(default=None, repr=False)
     cn_password: str | None = field(default=None, repr=False)
     cn_token_path: Path = Path("./garmin_cn_tokens.json")
@@ -66,7 +70,11 @@ class Settings:
                 name=ACCOUNT_GLOBAL,
                 provider_type="official_personal_api",
                 configured=global_configured,
-                detail="GARMIN_PERSONAL_API_KEY is set" if global_configured else "GARMIN_PERSONAL_API_KEY is missing",
+                detail=(
+                    f"GARMIN_PERSONAL_API_KEY is set ({self.personal_api_base_url})"
+                    if global_configured
+                    else "GARMIN_PERSONAL_API_KEY is missing"
+                ),
             ),
             AccountConfig(
                 name=ACCOUNT_CN,
@@ -114,8 +122,16 @@ def load_settings(env_file: str | Path | None = ".env") -> Settings:
     if default_account not in KNOWN_ACCOUNTS:
         default_account = ACCOUNT_GLOBAL
     transport = _env("MCP_TRANSPORT", "stdio").lower() or "stdio"
+    personal_api_region = _env("GARMIN_PERSONAL_API_REGION", "com").lower() or "com"
+    explicit_base_url = _env("GARMIN_PERSONAL_API_BASE_URL") or None
+    personal_api_base_url = resolve_personal_api_base_url(
+        base_url=explicit_base_url,
+        region=personal_api_region,
+    )
     return Settings(
         personal_api_key=_env("GARMIN_PERSONAL_API_KEY") or None,
+        personal_api_region=personal_api_region,
+        personal_api_base_url=personal_api_base_url,
         cn_email=_env("GARMIN_CN_EMAIL") or None,
         cn_password=_env("GARMIN_CN_PASSWORD") or None,
         cn_token_path=Path(_env("GARMIN_CN_TOKEN_PATH", "./garmin_cn_tokens.json") or "./garmin_cn_tokens.json"),

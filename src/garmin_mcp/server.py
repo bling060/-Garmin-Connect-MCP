@@ -64,7 +64,10 @@ class GarminService:
     def _build_providers(self) -> dict[str, GarminProvider]:
         providers: dict[str, GarminProvider] = {}
         if self.settings.personal_api_key:
-            providers[ACCOUNT_GLOBAL] = GlobalPersonalApiProvider(self.settings.personal_api_key)
+            providers[ACCOUNT_GLOBAL] = GlobalPersonalApiProvider(
+                self.settings.personal_api_key,
+                base_url=self.settings.personal_api_base_url,
+            )
         providers[ACCOUNT_CN] = ChinaGarminProvider(
             self.settings.cn_email,
             self.settings.cn_password,
@@ -135,13 +138,19 @@ class GarminService:
             hrv_daily = normalize_daily(hrv_raw, day)
             daily.hrv_ms = hrv_daily.hrv_ms
             daily.hrv_status = daily.hrv_status or hrv_daily.hrv_status
-        if daily.avg_stress is None:
-            daily.avg_stress = normalize_daily(stress_raw, day).avg_stress
+        if daily.avg_stress is None or daily.max_stress is None:
+            stress_daily = normalize_daily(stress_raw, day)
+            if daily.avg_stress is None:
+                daily.avg_stress = stress_daily.avg_stress
+            if daily.max_stress is None:
+                daily.max_stress = stress_daily.max_stress
         if daily.body_battery_high is None:
             bb = normalize_daily(bb_raw, day)
             daily.body_battery_high = bb.body_battery_high
             daily.body_battery_low = daily.body_battery_low or bb.body_battery_low
             daily.body_battery_latest = daily.body_battery_latest or bb.body_battery_latest
+            daily.body_battery_charged = daily.body_battery_charged or bb.body_battery_charged
+            daily.body_battery_drained = daily.body_battery_drained or bb.body_battery_drained
         sleep = normalize_sleep(sleep_raw, day)
         result: dict[str, Any] = {
             "account": name,

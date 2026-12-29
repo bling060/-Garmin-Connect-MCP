@@ -11,9 +11,35 @@ import httpx
 
 from garmin_mcp.providers.base import GarminProvider, GarminProviderError
 
-BASE_URL = "https://personal.connectapi.garmin.com"
+BASE_URL_COM = "https://personal.connectapi.garmin.com"
+BASE_URL_CN = "https://personal.connectapi.garmin.cn"
+BASE_URL = BASE_URL_COM
+REGION_BASE_URLS = {
+    "com": BASE_URL_COM,
+    "global": BASE_URL_COM,
+    "intl": BASE_URL_COM,
+    "international": BASE_URL_COM,
+    "cn": BASE_URL_CN,
+    "china": BASE_URL_CN,
+}
 TOKEN_PATH = "/personalapitoken-service/personal-api/personal-api-key/token"
 REFRESH_SKEW_SECONDS = 60
+
+
+def resolve_personal_api_base_url(
+    base_url: str | None = None,
+    region: str | None = None,
+) -> str:
+    """Resolve the Personal API base URL from an explicit URL or region (com|cn)."""
+    if base_url and base_url.strip():
+        return base_url.strip().rstrip("/")
+    if region and region.strip():
+        key = region.strip().lower()
+        resolved = REGION_BASE_URLS.get(key)
+        if resolved is None:
+            raise ValueError(f"Unknown GARMIN_PERSONAL_API_REGION '{region}'. Use 'com' or 'cn'.")
+        return resolved
+    return BASE_URL_COM
 
 # Paths verified against Garmin's official connect-personal-api-python client.
 PATH_DAILY_SUMMARIES = "/usersummary-service/v2/dailysummaries"
@@ -86,7 +112,8 @@ class GlobalPersonalApiProvider(GarminProvider):
         api_key: str,
         *,
         client: httpx.AsyncClient | None = None,
-        base_url: str = BASE_URL,
+        base_url: str | None = None,
+        region: str | None = None,
         clock: Any = time.time,
     ) -> None:
         if not api_key:
@@ -96,7 +123,7 @@ class GlobalPersonalApiProvider(GarminProvider):
                 account="global",
             )
         self._api_key = api_key
-        self._base_url = base_url.rstrip("/")
+        self._base_url = resolve_personal_api_base_url(base_url=base_url, region=region)
         self._http = client or httpx.AsyncClient(timeout=20.0)
         self._owns_client = client is None
         self._clock = clock

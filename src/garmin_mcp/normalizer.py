@@ -200,50 +200,169 @@ def to_hk_iso(value: Any) -> str | None:
 
 
 def _date_of(data: Any, fallback: str | None = None) -> str | None:
-    value = _find(data, "calendarDate", "calendar_date", "date", "summaryDate")
+    value = _first(data, "calendarDate", "calendar_date", "date", "summaryDate")
+    if not isinstance(value, str) or len(value) < 10:
+        value = _find(data, "calendarDate", "calendar_date", "date", "summaryDate")
     if isinstance(value, str) and len(value) >= 10:
         return value[:10]
     return fallback
 
 
+def _unwrap_single(raw: Any) -> Any:
+    if isinstance(raw, dict):
+        nested = raw.get("data")
+        if isinstance(nested, list):
+            return nested[0] if nested else {}
+        return raw
+    if isinstance(raw, list):
+        return raw[0] if raw else {}
+    return raw
+
+
+def _section(data: Any, key: str) -> dict[str, Any]:
+    if isinstance(data, dict):
+        value = data.get(key)
+        if isinstance(value, dict):
+            return value
+    return {}
+
+
 def normalize_daily(raw: Any, fallback_date: str | None = None) -> DailySummary:
-    day = _date_of(raw, fallback_date) or ""
-    distance = _find(raw, "totalDistanceMeters", "distanceInMeters", "wellnessDistanceMeters")
+    item = _unwrap_single(raw)
+    hrv_summary = _section(item, "hrvSummary")
+    day = _date_of(item, None) or _date_of(hrv_summary, fallback_date) or ""
+
+    movement = _section(item, "movement")
+    steps_block = _section(movement, "steps")
+    calories = _section(item, "calories")
+    heart_rate = _section(item, "heartRate")
+    stress = _section(item, "stress")
+    body_battery = _section(item, "bodyBattery")
+
+    # Prefer movement.steps.distanceInMeters so floorsAscended.distanceInMeters is never picked.
+    distance = _first(steps_block, "distanceInMeters")
     if distance is None:
-        distance = _find(raw, "totalDistance")
+        distance = _first(item, "totalDistanceMeters", "distanceInMeters", "wellnessDistanceMeters", "totalDistance")
+    if distance is None:
+        distance = _find(item, "totalDistanceMeters", "wellnessDistanceMeters", "totalDistance")
+
+    steps_raw = _first(steps_block, "value")
+    if steps_raw is None:
+        raw_movement_steps = movement.get("steps")
+        if not isinstance(raw_movement_steps, dict):
+            steps_raw = raw_movement_steps
+    if steps_raw is None:
+        steps_raw = _first(item, "totalSteps", "steps")
+    if steps_raw is None:
+        steps_raw = _find(item, "totalSteps")
+
+    resting_hr = _first(heart_rate, "restingValue")
+    if resting_hr is None:
+        resting_hr = _find(item, "restingHeartRate", "restingHR")
+
+    avg_stress = _first(stress, "avgLevel")
+    if avg_stress is None:
+        avg_stress = _find(item, "averageStressLevel", "avgStressLevel", "overallStressLevel")
+
+    max_stress = _first(stress, "maxLevel")
+    if max_stress is None:
+        max_stress = _find(item, "maxStressLevel")
+
+    bb_high = _first(body_battery, "maxValue")
+    if bb_high is None:
+        bb_high = _find(item, "bodyBatteryHighestValue", "bodyBatteryHigh")
+
+    bb_low = _first(body_battery, "minValue")
+    if bb_low is None:
+        bb_low = _find(item, "bodyBatteryLowestValue", "bodyBatteryLow")
+
+    bb_latest = _first(body_battery, "latestValue")
+    if bb_latest is None:
+        candidate = _find(item, "bodyBatteryMostRecentValue", "bodyBattery")
+        if not isinstance(candidate, dict):
+            bb_latest = candidate
+
+    bb_charged = _first(body_battery, "chargedValue")
+    if bb_charged is None:
+        bb_charged = _find(item, "bodyBatteryChargedValue", "charged")
+
+    bb_drained = _first(body_battery, "drainedValue")
+    if bb_drained is None:
+        bb_drained = _find(item, "bodyBatteryDrainedValue", "drained")
+
+    active_kcal = _first(calories, "burnedActive")
+    if active_kcal is None:
+        active_kcal = _find(item, "activeKilocalories", "activeCalories")
+
+    total_kcal = _first(calories, "burnedTotal")
+    if total_kcal is None:
+        total_kcal = _find(item, "totalKilocalories", "totalCalories")
+
+    # Prefer hrvSummary fields before recursive lookup so hrvReadings[0].hrvValue cannot shadow lastNightAvg.
+    hrv_ms = _first(hrv_summary, "lastNightAvg", "weeklyAvg")
+    if hrv_ms is None:
+        hrv_ms = _first(item, "lastNightAvg", "weeklyAvg", "hrvValue")
+    if hrv_ms is None:
+        hrv_ms = _find(item, "lastNightAvg", "weeklyAvg", "hrvValue")
+
+    hrv_status_raw = _first(hrv_summary, "status", "hrvStatus")
+    if hrv_status_raw is None:
+        hrv_status_raw = _first(item, "hrvStatus", "status")
+    if hrv_status_raw is None:
+        hrv_status_raw = _find(item, "hrvStatus", "status")
+    hrv_status = hrv_status_raw if isinstance(hrv_status_raw, str) else None
+
     return DailySummary(
         date=day,
-        steps=_int(_find(raw, "totalSteps", "steps")),
-        resting_hr=_int(_find(raw, "restingHeartRate", "restingHR")),
-        avg_stress=_int(_find(raw, "averageStressLevel", "avgStressLevel", "overallStressLevel")),
-        body_battery_high=_int(_find(raw, "bodyBatteryHighestValue", "bodyBatteryHigh")),
-        body_battery_low=_int(_find(raw, "bodyBatteryLowestValue", "bodyBatteryLow")),
-        body_battery_latest=_int(_find(raw, "bodyBatteryMostRecentValue", "bodyBattery")),
+        steps=_int(steps_raw),
+        resting_hr=_int(resting_hr),
+        avg_stress=_int(avg_stress),
+        max_stress=_int(max_stress),
+        body_battery_high=_int(bb_high),
+        body_battery_low=_int(bb_low),
+        body_battery_latest=_int(bb_latest),
+        body_battery_charged=_int(bb_charged),
+        body_battery_drained=_int(bb_drained),
         distance_km=meters_to_km(distance),
-        active_kcal=_num(_find(raw, "activeKilocalories", "activeCalories")),
-        hrv_ms=_num(_find(raw, "lastNightAvg", "hrvValue", "weeklyAvg")),
-        hrv_status=_find(raw, "hrvStatus", "status") if isinstance(_find(raw, "hrvStatus", "status"), str) else None,
+        active_kcal=_num(active_kcal),
+        total_kcal=_num(total_kcal),
+        hrv_ms=_num(hrv_ms),
+        hrv_status=hrv_status,
     )
 
 
 def normalize_sleep(raw: Any, fallback_date: str | None = None) -> SleepSummary:
-    dto = raw.get("dailySleepDTO") if isinstance(raw, dict) and isinstance(raw.get("dailySleepDTO"), dict) else raw
-    score = _find(dto, "overallScore", "sleepScore", "score")
+    item = _unwrap_single(raw)
+    dto = item.get("dailySleepDTO") if isinstance(item, dict) and isinstance(item.get("dailySleepDTO"), dict) else item
+    score = _first(dto, "overallScore", "sleepScore", "score")
     if isinstance(score, dict):
         score = score.get("value")
-    scores = _find(dto, "sleepScores")
+    scores = _first(dto, "sleepScores") or _find(dto, "sleepScores")
     if score is None and isinstance(scores, dict):
         overall = scores.get("overall")
         score = overall.get("value") if isinstance(overall, dict) else overall
-    start = _find(dto, "sleepStartTimestampGMT", "sleepStartTimestampLocal")
-    end = _find(dto, "sleepEndTimestampGMT", "sleepEndTimestampLocal")
+    if score is None:
+        score = _find(dto, "overallScore", "sleepScore", "score")
+        if isinstance(score, dict):
+            score = score.get("value")
+    start = _first(dto, "sleepStartTimestampGMT", "sleepStartTimestampLocal")
+    if start is None:
+        start = _find(dto, "sleepStartTimestampGMT", "sleepStartTimestampLocal")
+    end = _first(dto, "sleepEndTimestampGMT", "sleepEndTimestampLocal")
+    if end is None:
+        end = _find(dto, "sleepEndTimestampGMT", "sleepEndTimestampLocal")
+
+    def _sleep_sec(*keys: str) -> Any:
+        val = _first(dto, *keys)
+        return val if val is not None else _find(dto, *keys)
+
     return SleepSummary(
         date=_date_of(dto, fallback_date) or "",
-        duration_min=seconds_to_min(_find(dto, "sleepTimeSeconds", "durationInSeconds")),
-        deep_min=seconds_to_min(_find(dto, "deepSleepSeconds")),
-        light_min=seconds_to_min(_find(dto, "lightSleepSeconds")),
-        rem_min=seconds_to_min(_find(dto, "remSleepSeconds")),
-        awake_min=seconds_to_min(_find(dto, "awakeSleepSeconds")),
+        duration_min=seconds_to_min(_sleep_sec("sleepTimeSeconds", "durationInSeconds")),
+        deep_min=seconds_to_min(_sleep_sec("deepSleepSeconds")),
+        light_min=seconds_to_min(_sleep_sec("lightSleepSeconds")),
+        rem_min=seconds_to_min(_sleep_sec("remSleepSeconds")),
+        awake_min=seconds_to_min(_sleep_sec("awakeSleepSeconds")),
         score=_int(score),
         start_time=to_hk_iso(start),
         end_time=to_hk_iso(end),
@@ -251,7 +370,9 @@ def normalize_sleep(raw: Any, fallback_date: str | None = None) -> SleepSummary:
 
 
 def _activity_type(raw: Any) -> str | None:
-    value = _find(raw, "activityType", "activityTypeDTO", "typeKey")
+    value = _first(raw, "activityType", "activityTypeDTO", "typeKey")
+    if value is None:
+        value = _find(raw, "activityType", "activityTypeDTO", "typeKey")
     if isinstance(value, dict):
         value = value.get("typeKey") or value.get("typeId")
     if isinstance(value, str):
@@ -260,28 +381,53 @@ def _activity_type(raw: Any) -> str | None:
 
 
 def normalize_workout(raw: Any) -> WorkoutSummary:
-    activity_id = _find(raw, "activityId", "activity_id", "id")
-    start_gmt = _find(raw, "startTimeGMT", "beginTimestamp")
-    start_local = _find(raw, "startTimeLocal")
+    activity_id = _first(raw, "activityId", "activity_id", "id")
+    if activity_id is None:
+        activity_id = _find(raw, "activityId", "activity_id", "id")
+    start_gmt = _first(raw, "startTimeGMT", "beginTimestamp")
+    if start_gmt is None:
+        start_gmt = _find(raw, "startTimeGMT", "beginTimestamp")
+    start_local = _first(raw, "startTimeLocal")
+    if start_local is None:
+        start_local = _find(raw, "startTimeLocal")
     start = to_hk_iso(start_gmt) if start_gmt is not None else None
     if start is None and isinstance(start_local, str):
         # Local wall time: keep the clock and mark UTC+8.
         text = start_local.strip().replace(" ", "T")
         start = text[:19] + "+08:00" if len(text) >= 19 else text
-    duration = _find(raw, "duration", "elapsedDuration", "movingDuration")
-    distance = _find(raw, "distance")
+    duration = _first(raw, "duration", "elapsedDuration", "movingDuration")
+    if duration is None:
+        duration = _find(raw, "duration", "elapsedDuration", "movingDuration")
+    distance = _first(raw, "distance")
+    if distance is None:
+        distance = _find(raw, "distance")
+    name = _first(raw, "activityName", "name")
+    if name is None:
+        name = _find(raw, "activityName", "name")
+    avg_hr = _first(raw, "averageHR", "avgHr", "averageHeartRate")
+    if avg_hr is None:
+        avg_hr = _find(raw, "averageHR", "avgHr", "averageHeartRate")
+    max_hr = _first(raw, "maxHR", "maxHeartRate")
+    if max_hr is None:
+        max_hr = _find(raw, "maxHR", "maxHeartRate")
+    calories = _first(raw, "calories")
+    if calories is None:
+        calories = _find(raw, "calories")
+    training_effect = _first(raw, "aerobicTrainingEffect", "trainingEffect")
+    if training_effect is None:
+        training_effect = _find(raw, "aerobicTrainingEffect", "trainingEffect")
     return WorkoutSummary(
         activity_id=str(activity_id) if activity_id is not None else "",
-        name=_find(raw, "activityName", "name") if isinstance(_find(raw, "activityName", "name"), str) else None,
+        name=name if isinstance(name, str) else None,
         activity_type=_activity_type(raw),
         start_time=start,
         duration_min=seconds_to_min(duration),
         distance_km=meters_to_km(distance),
         avg_pace=pace_min_per_km(duration, distance),
-        avg_hr=_int(_find(raw, "averageHR", "avgHr", "averageHeartRate")),
-        max_hr=_int(_find(raw, "maxHR", "maxHeartRate")),
-        calories=_num(_find(raw, "calories")),
-        training_effect=_num(_find(raw, "aerobicTrainingEffect", "trainingEffect")),
+        avg_hr=_int(avg_hr),
+        max_hr=_int(max_hr),
+        calories=_num(calories),
+        training_effect=_num(training_effect),
     )
 
 

@@ -19,11 +19,15 @@ class DailySummary(CompactModel):
     steps: int | None = None
     resting_hr: int | None = None
     avg_stress: int | None = None
+    max_stress: int | None = None
     body_battery_high: int | None = None
     body_battery_low: int | None = None
     body_battery_latest: int | None = None
+    body_battery_charged: int | None = None
+    body_battery_drained: int | None = None
     distance_km: float | None = None
     active_kcal: float | None = None
+    total_kcal: float | None = None
     hrv_ms: float | None = None
     hrv_status: str | None = None
 

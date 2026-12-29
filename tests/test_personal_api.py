@@ -182,3 +182,42 @@ async def test_all_official_personal_api_paths_match_client():
         ("GET", "/activity-service/activity/12345", {}),
         ("GET", "/activity-service/activity/12345/workouts", {}),
     ]
+
+
+@pytest.mark.asyncio
+async def test_cn_region_and_explicit_base_url_routing(monkeypatch: pytest.MonkeyPatch, tmp_path):
+    from garmin_mcp.config import load_settings
+    from garmin_mcp.providers.personal_api import BASE_URL_CN, BASE_URL_COM, resolve_personal_api_base_url
+
+    assert resolve_personal_api_base_url() == BASE_URL_COM
+    assert resolve_personal_api_base_url(region="cn") == BASE_URL_CN
+    assert resolve_personal_api_base_url(region="com") == BASE_URL_COM
+    assert resolve_personal_api_base_url(base_url="https://personal.connectapi.garmin.cn/", region="com") == BASE_URL_CN
+    with pytest.raises(ValueError, match="GARMIN_PERSONAL_API_REGION"):
+        resolve_personal_api_base_url(region="jp")
+
+    monkeypatch.delenv("GARMIN_PERSONAL_API_BASE_URL", raising=False)
+    monkeypatch.setenv("GARMIN_PERSONAL_API_REGION", "cn")
+    monkeypatch.setenv("GARMIN_PERSONAL_API_KEY", "synthetic-key")
+    settings_cn = load_settings(tmp_path / "missing.env")
+    assert settings_cn.personal_api_base_url == BASE_URL_CN
+
+    monkeypatch.setenv("GARMIN_PERSONAL_API_BASE_URL", "https://personal.connectapi.garmin.com/")
+    settings_override = load_settings(tmp_path / "missing.env")
+    assert settings_override.personal_api_base_url == BASE_URL_COM
+
+    now = time.time()
+    token = _jwt(now + 3600)
+    hosts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        hosts.append(request.url.host)
+        if request.url.path == TOKEN_PATH:
+            return httpx.Response(200, text=token)
+        return httpx.Response(200, json={"data": []})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = GlobalPersonalApiProvider("test-key", client=client, region="cn", clock=lambda: now)
+    assert await provider.get_daily_summaries("2026-12-28", "2026-12-28") == {"data": []}
+    await client.aclose()
+    assert hosts == ["personal.connectapi.garmin.cn", "personal.connectapi.garmin.cn"]
