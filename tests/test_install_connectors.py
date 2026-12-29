@@ -164,3 +164,99 @@ def test_bundled_templates_use_placeholders_without_secrets():
         assert "C:/Users" not in raw
         assert "C:\\Users" not in raw
         assert "GARMIN_PERSONAL_API_KEY" not in raw
+
+
+def test_with_skill_installs_bundled_skill_and_backs_up_existing(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+):
+    config_file = tmp_path / "mcp_config.json"
+    skill_dest = tmp_path / "skills" / "garmin-health-coach" / "SKILL.md"
+    source_skill = REPO_ROOT / "skills" / "garmin-health-coach" / "SKILL.md"
+
+    # 1. Fresh install with --with-skill
+    code = installer.main(
+        [
+            "--client",
+            "antigravity",
+            "--repo",
+            str(REPO_ROOT),
+            "--config",
+            str(config_file),
+            "--with-skill",
+            "--skill-path",
+            str(skill_dest),
+        ]
+    )
+    assert code == 0
+    assert config_file.is_file()
+    assert skill_dest.is_file()
+    assert skill_dest.read_text(encoding="utf-8") == source_skill.read_text(encoding="utf-8")
+    assert list(skill_dest.parent.glob("*.bak")) == []
+    assert "garmin-health-coach" in capsys.readouterr().out
+
+    # 2. Overwrite existing SKILL.md -> must create timestamped .bak preserving old content
+    skill_dest.write_text("# Old custom skill\n", encoding="utf-8")
+    fixed_time = datetime(2026, 12, 29, 21, 5, 0)
+    result = installer.install_connector(
+        client="antigravity",
+        repo=REPO_ROOT,
+        config_path=config_file,
+        with_skill=True,
+        skill_path=skill_dest,
+        dry_run=False,
+        now=fixed_time,
+    )
+    assert result.skill_result is not None
+    assert result.skill_result.existed is True
+    assert result.skill_result.wrote_file is True
+    expected_bak = skill_dest.parent / "SKILL.md.20261229-210500.bak"
+    assert result.skill_result.backup_path == expected_bak
+    assert expected_bak.read_text(encoding="utf-8") == "# Old custom skill\n"
+    assert skill_dest.read_text(encoding="utf-8") == source_skill.read_text(encoding="utf-8")
+
+
+def test_with_skill_dry_run_makes_no_disk_changes(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    # Case 1: neither config nor skill exists
+    config_file = tmp_path / "new_cfg" / "mcp_config.json"
+    skill_dest = tmp_path / "new_skills" / "garmin-health-coach" / "SKILL.md"
+    code = installer.main(
+        [
+            "--client",
+            "antigravity",
+            "--repo",
+            str(REPO_ROOT),
+            "--config",
+            str(config_file),
+            "--with-skill",
+            "--skill-path",
+            str(skill_dest),
+            "--dry-run",
+        ]
+    )
+    assert code == 0
+    assert not config_file.exists()
+    assert not skill_dest.exists()
+    assert not skill_dest.parent.exists()
+
+    # Case 2: existing SKILL.md remains untouched and no .bak is created
+    skill_dest.parent.mkdir(parents=True)
+    skill_dest.write_text("# Keep unchanged\n", encoding="utf-8")
+    code2 = installer.main(
+        [
+            "--client",
+            "antigravity",
+            "--repo",
+            str(REPO_ROOT),
+            "--config",
+            str(config_file),
+            "--with-skill",
+            "--skill-path",
+            str(skill_dest),
+            "--dry-run",
+        ]
+    )
+    assert code2 == 0
+    assert skill_dest.read_text(encoding="utf-8") == "# Keep unchanged\n"
+    assert list(skill_dest.parent.glob("*.bak")) == []
+    assert "[DRY-RUN]" in capsys.readouterr().out

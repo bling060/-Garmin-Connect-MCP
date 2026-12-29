@@ -10,9 +10,9 @@ from zoneinfo import ZoneInfo
 from fastmcp import FastMCP
 
 from garmin_mcp.cache import SqliteCache
-from garmin_mcp.config import ACCOUNT_CN, ACCOUNT_GLOBAL, Settings, load_settings
+from garmin_mcp.config import ACCOUNT_CN, ACCOUNT_GLOBAL, Settings, load_goal_profile, load_settings
 from garmin_mcp.fit import apply_fit_to_workout, parse_fit_summary
-from garmin_mcp.models import AccountStatus, WorkoutSummary
+from garmin_mcp.models import AccountStatus, DayBundle, GoalProfile, WorkoutSummary
 from garmin_mcp.normalizer import (
     build_overview,
     compare_period_summaries,
@@ -23,7 +23,7 @@ from garmin_mcp.normalizer import (
     summarize_period,
     normalize_daily,
 )
-from garmin_mcp.training import training_review_for_period
+from garmin_mcp.training import compute_readiness, training_review_for_period
 from garmin_mcp.providers.base import GarminProvider, GarminProviderError
 from garmin_mcp.providers.china_api import ChinaGarminProvider
 from garmin_mcp.providers.personal_api import GlobalPersonalApiProvider
@@ -104,6 +104,68 @@ class GarminService:
         self.cache.set(account, key, value, end_date=end_date)
         return value
 
+    def _cached_recent_workouts(self, account: str, end: date) -> list[WorkoutSummary]:
+        """Read cached workouts from memory/SQLite without making an extra Garmin request."""
+        for window in (7, 14):
+            start_s = (end - timedelta(days=window - 1)).isoformat()
+            end_s = end.isoformat()
+            cached = self.cache.get(account, f"workouts:{start_s}:{end_s}:")
+            if isinstance(cached, list):
+                return [normalize_workout(row) for row in cached]
+            if isinstance(cached, dict) and isinstance(cached.get("activities"), list):
+                return [normalize_workout(row) for row in cached["activities"]]
+        return []
+
+    async def _baseline_history(
+        self,
+        name: str,
+        provider: GarminProvider,
+        start: date,
+        end: date,
+        current_bundles: list[DayBundle],
+    ) -> list[DayBundle]:
+        """Build a 14-day window of history without extra requests when days >= 14."""
+        target_start = end - timedelta(days=13)
+        if target_start >= start:
+            return list(current_bundles)
+        prior_end = start - timedelta(days=1)
+        prior_start_s = target_start.isoformat()
+        prior_end_s = prior_end.isoformat()
+        try:
+            prior_dailies = await self._cached(
+                name,
+                f"dailies:{prior_start_s}:{prior_end_s}",
+                prior_end_s,
+                lambda: provider.get_daily_summaries(prior_start_s, prior_end_s),
+            )
+            prior_sleeps = await self._cached(
+                name,
+                f"sleeps:{prior_start_s}:{prior_end_s}",
+                prior_end_s,
+                lambda: provider.get_sleep_summaries(prior_start_s, prior_end_s),
+            )
+            prior_hrvs = await self._cached(
+                name,
+                f"hrv:{prior_start_s}:{prior_end_s}",
+                prior_end_s,
+                lambda: provider.get_hrv_summaries(prior_start_s, prior_end_s),
+            )
+        except Exception:
+            return list(current_bundles)
+        prior_overview = build_overview(
+            account=name,
+            days=(prior_end - target_start).days + 1,
+            start_date=prior_start_s,
+            end_date=prior_end_s,
+            dailies=prior_dailies,
+            sleeps=prior_sleeps,
+            hrvs=prior_hrvs,
+        )
+        by_date = {bundle.date: bundle for bundle in prior_overview.daily}
+        for bundle in current_bundles:
+            by_date[bundle.date] = bundle
+        return [by_date[d] for d in sorted(by_date)]
+
     async def health_overview(self, days: int = 7, account: str | None = None) -> dict[str, Any]:
         days = max(1, min(int(days), 90))
         name, provider = self.provider_for(account)
@@ -122,6 +184,26 @@ class GarminService:
             sleeps=sleeps,
             hrvs=hrvs,
         )
+        history_14d = await self._baseline_history(name, provider, start, end, overview.daily)
+        today_bundle: DayBundle | None = None
+        for candidate in reversed(overview.daily):
+            has_daily = candidate.daily is not None and any(
+                v is not None
+                for v in (
+                    candidate.daily.resting_hr,
+                    candidate.daily.hrv_ms,
+                    candidate.daily.avg_stress,
+                    candidate.daily.body_battery_high,
+                    candidate.daily.body_battery_latest,
+                )
+            )
+            has_sleep = candidate.sleep is not None and candidate.sleep.duration_min is not None
+            if has_daily or has_sleep:
+                today_bundle = candidate
+                break
+        recent_workouts = self._cached_recent_workouts(name, end)
+        overview.readiness = compute_readiness(today_bundle, history_14d, recent_workouts)
+        overview.profile = load_goal_profile(self.settings.profile_path)
         return dump_model(overview)
 
     async def daily_detail(self, day: str, account: str | None = None, include_raw: bool = False) -> dict[str, Any]:
@@ -404,6 +486,80 @@ async def compare_periods(
 async def list_accounts() -> dict[str, Any]:
     """List configured accounts (global, cn) and cache health without exposing secrets."""
     return await _safe(get_service().accounts())
+
+
+def _profile_prompt_context() -> str:
+    profile: GoalProfile | None = load_goal_profile(get_service().settings.profile_path)
+    if profile is None:
+        return ""
+    parts: list[str] = []
+    if profile.goal:
+        parts.append(f"goal={profile.goal}")
+    if profile.weekly_sessions_target is not None:
+        parts.append(f"weekly_sessions_target={profile.weekly_sessions_target}")
+    if profile.notes:
+        parts.append(f"notes={profile.notes}")
+    if not parts:
+        return ""
+    return "\nUser goal profile (from local profile.json): " + "; ".join(parts) + "."
+
+
+def _account_clause(account: str | None) -> str:
+    return f', account="{account}"' if account else ""
+
+
+@mcp.prompt()
+def daily_readiness(account: str | None = None) -> str:
+    """Assess today's training readiness against the user's 14-day Garmin baseline."""
+    acct = _account_clause(account)
+    profile_ctx = _profile_prompt_context()
+    return (
+        "Run a strictly read-only daily readiness assessment using the Garmin Connect MCP tools:\n"
+        f"1. Call get_health_overview(days=14{acct}) and list_workouts(days=7{acct}).\n"
+        "2. Inspect the computed `readiness` object (level: green/yellow/red, score 0-100, "
+        "baseline_deltas, signals, recommended_intensity) against the user's own 14-day baseline.\n"
+        "3. Factor in recent 7-day workouts and any user goal profile present.\n"
+        "4. Deliver a concise, actionable report with:\n"
+        "   - Readiness status (Green Push / Yellow Moderate / Red Recover) & key baseline deltas\n"
+        "   - Today's recommended training intensity, volume, and RPE\n"
+        "   - Recovery & sleep advice\n"
+        "   - 7-day trend summary"
+        f"{profile_ctx}"
+    )
+
+
+@mcp.prompt()
+def weekly_training_review(account: str | None = None) -> str:
+    """Review the past 7 days of training volume, load, and recovery vs the prior week."""
+    acct = _account_clause(account)
+    profile_ctx = _profile_prompt_context()
+    return (
+        "Perform a weekly training review using the read-only Garmin Connect MCP tools:\n"
+        f"1. Call get_health_overview(days=14{acct}) and list_workouts(days=14{acct}).\n"
+        f"2. Call compare_periods(start_a, end_a, start_b, end_b{acct}) comparing the previous 7-day block "
+        "(period A) against the most recent 7-day block (period B).\n"
+        "3. Summarize weekly session count, total duration, distance, training_load delta, "
+        "and recovery shifts (sleep duration, resting HR, HRV if available, stress).\n"
+        "4. Give 2-3 concrete adjustments for next week's training volume and recovery."
+        f"{profile_ctx}"
+    )
+
+
+@mcp.prompt()
+def recovery_check(days: int = 7, account: str | None = None) -> str:
+    """Deep-dive into sleep, stress, Body Battery, resting HR, and HRV recovery signals."""
+    window = max(14, int(days))
+    acct = _account_clause(account)
+    profile_ctx = _profile_prompt_context()
+    return (
+        "Run a focused recovery check using the read-only Garmin Connect MCP tools:\n"
+        f"1. Call get_health_overview(days={window}{acct}) and list_workouts(days={days}{acct}).\n"
+        f"2. If `readiness.level` is yellow or red, also call get_daily_detail(date=readiness.date{acct}) "
+        "to inspect sleep stages (deep/light/REM/awake), Body Battery charge/drain, and max stress.\n"
+        "3. Identify primary fatigue drivers compared to the 14-day personal baseline (do not fabricate missing metrics like HRV).\n"
+        "4. Provide a concise 24-48h recovery plan covering sleep timing, nutrition/hydration focus, and deload guidance."
+        f"{profile_ctx}"
+    )
 
 
 class BearerAuthMiddleware:

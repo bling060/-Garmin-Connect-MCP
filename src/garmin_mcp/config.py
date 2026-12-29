@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from garmin_mcp.models import GoalProfile
 from garmin_mcp.providers.personal_api import BASE_URL_COM, resolve_personal_api_base_url
 
 ACCOUNT_GLOBAL = "global"
@@ -56,6 +58,7 @@ class Settings:
     timezone: str = "Asia/Hong_Kong"
     cache_db: Path = Path("./garmin_cache.db")
     cache_ttl_seconds: int = 600
+    profile_path: Path = Path("./profile.json")
     transport: str = "stdio"
     http_bearer_token: str | None = field(default=None, repr=False)
     http_host: str = "127.0.0.1"
@@ -139,8 +142,39 @@ def load_settings(env_file: str | Path | None = ".env") -> Settings:
         timezone=_env("GARMIN_TIMEZONE", "Asia/Hong_Kong") or "Asia/Hong_Kong",
         cache_db=Path(_env("GARMIN_CACHE_DB", "./garmin_cache.db") or "./garmin_cache.db"),
         cache_ttl_seconds=max(0, ttl),
+        profile_path=Path(_env("GARMIN_PROFILE_PATH", "./profile.json") or "./profile.json"),
         transport=transport,
         http_bearer_token=_env("MCP_HTTP_BEARER_TOKEN") or None,
         http_host=_env("MCP_HTTP_HOST", "127.0.0.1") or "127.0.0.1",
         http_port=port,
     )
+
+
+def load_goal_profile(path: str | Path | None) -> GoalProfile | None:
+    """Load non-sensitive goal fields from an optional local profile.json."""
+    if path is None:
+        return None
+    profile_file = Path(path)
+    if not profile_file.is_file():
+        return None
+    try:
+        raw = json.loads(profile_file.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+
+    goal_val = raw.get("goal")
+    goal = goal_val.strip() if isinstance(goal_val, str) and goal_val.strip() else None
+
+    target_raw = raw.get("weekly_sessions_target")
+    weekly_target: int | None = None
+    if isinstance(target_raw, int) and not isinstance(target_raw, bool) and target_raw > 0:
+        weekly_target = target_raw
+
+    notes_val = raw.get("notes")
+    notes = notes_val.strip() if isinstance(notes_val, str) and notes_val.strip() else None
+
+    if goal is None and weekly_target is None and notes is None:
+        return None
+    return GoalProfile(goal=goal, weekly_sessions_target=weekly_target, notes=notes)

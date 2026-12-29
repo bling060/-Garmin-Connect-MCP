@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -78,6 +78,26 @@ class TrainingReview(CompactModel):
     training_load: float | None = None
 
 
+class ReadinessSummary(CompactModel):
+    """Daily training readiness scored against the user's own 14-day baseline."""
+
+    date: str | None = None
+    level: Literal["green", "yellow", "red"]
+    score: int
+    recommended_intensity: Literal["push", "moderate", "recover"]
+    baseline_days: int = 0
+    baseline_deltas: dict[str, float] = Field(default_factory=dict)
+    signals: list[str] = Field(default_factory=list)
+
+
+class GoalProfile(CompactModel):
+    """Non-sensitive local training goal profile loaded from profile.json."""
+
+    goal: str | None = None
+    weekly_sessions_target: int | None = None
+    notes: str | None = None
+
+
 class DayBundle(CompactModel):
     date: str
     daily: DailySummary | None = None
@@ -90,6 +110,8 @@ class HealthOverview(CompactModel):
     start_date: str
     end_date: str
     averages: dict[str, Any] = Field(default_factory=dict)
+    readiness: ReadinessSummary | None = None
+    profile: GoalProfile | None = None
     daily: list[DayBundle] = Field(default_factory=list)
 
 

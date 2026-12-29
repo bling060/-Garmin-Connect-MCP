@@ -15,6 +15,19 @@ from typing import Any
 
 SUPPORTED_CLIENTS = ("antigravity",)
 SERVER_NAME = "garmin-connect"
+SKILL_NAME = "garmin-health-coach"
+
+
+@dataclass(frozen=True)
+class SkillInstallResult:
+    """Summary of a bundled Skill install (or dry-run) operation."""
+
+    source_path: Path
+    target_path: Path
+    existed: bool
+    dry_run: bool
+    wrote_file: bool
+    backup_path: Path | None
 
 
 @dataclass(frozen=True)
@@ -29,12 +42,20 @@ class InstallResult:
     wrote_file: bool
     backup_path: Path | None
     merged_config: dict[str, Any]
+    skill_result: SkillInstallResult | None = None
 
 
 def default_config_path(client: str) -> Path:
     """Return the default MCP config path for the given client."""
     if client == "antigravity":
         return Path.home() / ".gemini" / "config" / "mcp_config.json"
+    raise ValueError(f"Unsupported client '{client}'. Supported: {', '.join(SUPPORTED_CLIENTS)}")
+
+
+def default_skill_path(client: str) -> Path:
+    """Return the default Antigravity Skill destination path."""
+    if client == "antigravity":
+        return Path.home() / ".gemini" / "config" / "skills" / SKILL_NAME / "SKILL.md"
     raise ValueError(f"Unsupported client '{client}'. Supported: {', '.join(SUPPORTED_CLIENTS)}")
 
 
@@ -94,11 +115,67 @@ def merge_config(
     return merged
 
 
+def install_skill(
+    *,
+    client: str,
+    repo: str | Path,
+    skill_path: str | Path | None = None,
+    dry_run: bool = False,
+    now: datetime | None = None,
+) -> SkillInstallResult:
+    """Install the bundled garmin-health-coach SKILL.md with backup safety."""
+    if client not in SUPPORTED_CLIENTS:
+        raise ValueError(f"Unsupported client '{client}'. Supported: {', '.join(SUPPORTED_CLIENTS)}")
+
+    repo_path = Path(repo).expanduser().resolve()
+    source_path = repo_path / "skills" / SKILL_NAME / "SKILL.md"
+    if not source_path.is_file():
+        raise FileNotFoundError(f"Bundled skill file not found: {source_path}")
+
+    target_path = (
+        Path(skill_path).expanduser().resolve()
+        if skill_path is not None
+        else default_skill_path(client)
+    )
+    existed = target_path.exists()
+    if existed and target_path.is_dir():
+        raise ValueError(f"Skill path is a directory, expected a file: {target_path}")
+
+    if dry_run:
+        return SkillInstallResult(
+            source_path=source_path,
+            target_path=target_path,
+            existed=existed,
+            dry_run=True,
+            wrote_file=False,
+            backup_path=None,
+        )
+
+    backup_path: Path | None = None
+    if existed:
+        backup_path = _next_backup_path(target_path, now=now)
+        shutil.copy2(target_path, backup_path)
+    else:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+
+    shutil.copy2(source_path, target_path)
+    return SkillInstallResult(
+        source_path=source_path,
+        target_path=target_path,
+        existed=existed,
+        dry_run=False,
+        wrote_file=True,
+        backup_path=backup_path,
+    )
+
+
 def install_connector(
     *,
     client: str,
     repo: str | Path,
     config_path: str | Path | None = None,
+    with_skill: bool = False,
+    skill_path: str | Path | None = None,
     dry_run: bool = False,
     now: datetime | None = None,
 ) -> InstallResult:
@@ -120,7 +197,24 @@ def install_connector(
     existing_data = _load_existing_config(target_path) if existed else {}
     merged = merge_config(existing_data, repo_path)
 
+    # Validate bundled skill source before writing config so partial writes do not occur.
+    if with_skill:
+        source_skill = repo_path / "skills" / SKILL_NAME / "SKILL.md"
+        if not source_skill.is_file():
+            raise FileNotFoundError(f"Bundled skill file not found: {source_skill}")
+
     if dry_run:
+        skill_result = (
+            install_skill(
+                client=client,
+                repo=repo_path,
+                skill_path=skill_path,
+                dry_run=True,
+                now=now,
+            )
+            if with_skill
+            else None
+        )
         return InstallResult(
             client=client,
             repo_path=repo_path,
@@ -130,6 +224,7 @@ def install_connector(
             wrote_file=False,
             backup_path=None,
             merged_config=merged,
+            skill_result=skill_result,
         )
 
     backup_path: Path | None = None
@@ -142,6 +237,18 @@ def install_connector(
     serialized = json.dumps(merged, indent=2, ensure_ascii=False) + "\n"
     target_path.write_text(serialized, encoding="utf-8")
 
+    skill_result = (
+        install_skill(
+            client=client,
+            repo=repo_path,
+            skill_path=skill_path,
+            dry_run=False,
+            now=now,
+        )
+        if with_skill
+        else None
+    )
+
     return InstallResult(
         client=client,
         repo_path=repo_path,
@@ -151,6 +258,7 @@ def install_connector(
         wrote_file=True,
         backup_path=backup_path,
         merged_config=merged,
+        skill_result=skill_result,
     )
 
 
@@ -175,6 +283,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional override for the client MCP config JSON path.",
     )
     parser.add_argument(
+        "--with-skill",
+        action="store_true",
+        help="Also install the bundled garmin-health-coach SKILL.md into the client's skills folder.",
+    )
+    parser.add_argument(
+        "--skill-path",
+        default=None,
+        help="Optional override for the destination SKILL.md path when --with-skill is set.",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Preview the merged config without creating backups or writing files.",
@@ -191,12 +309,22 @@ def _print_summary(result: InstallResult) -> None:
         print(f"[{mode}] Backup created: {result.backup_path}")
     elif result.dry_run and result.existed:
         print("[DRY-RUN] Backup would be created before writing (no files modified).")
+    if result.skill_result is not None:
+        skill = result.skill_result
+        skill_action = "update existing" if skill.existed else "install new"
+        print(f"[{mode}] Skill: {skill_action} {SKILL_NAME} -> {skill.target_path}")
+        if skill.backup_path is not None:
+            print(f"[{mode}] Skill backup created: {skill.backup_path}")
+        elif skill.dry_run and skill.existed:
+            print("[DRY-RUN] Skill backup would be created before overwriting (no files modified).")
     print("\nMerged mcpServers['garmin-connect'] preview:")
     print(json.dumps({"mcpServers": {SERVER_NAME: result.merged_config["mcpServers"][SERVER_NAME]}}, indent=2, ensure_ascii=False))
     print("\nNext steps:")
     print(f"  1. Ensure {result.repo_path / '.env'} is configured (copy from .env.example; never put secrets in mcp_config.json).")
     print("  2. Restart or reload Antigravity so it picks up the 'garmin-connect' MCP server.")
     print("  3. Run the read-only 'list_accounts' tool in chat to verify connectivity.")
+    if result.skill_result is not None:
+        print("  4. Try asking: '检查我的健康状态' or 'check my training readiness' to invoke garmin-health-coach.")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -207,6 +335,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             client=args.client,
             repo=args.repo,
             config_path=args.config,
+            with_skill=args.with_skill,
+            skill_path=args.skill_path,
             dry_run=args.dry_run,
         )
     except (OSError, ValueError) as exc:

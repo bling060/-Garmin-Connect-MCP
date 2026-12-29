@@ -40,7 +40,7 @@ py -3.12 -m venv .venv
 | `MCP_TRANSPORT` | `stdio` (default) or `streamable-http`. |
 | `MCP_HTTP_BEARER_TOKEN` | Required when transport is `streamable-http`. |
 
-Never commit `.env`, token files, `*.db`, or `*.fit`.
+Never commit `.env`, `profile.json`, token files, `*.db`, or `*.fit`.
 
 ## Run
 
@@ -50,12 +50,31 @@ uv run garmin-mcp
 
 Tools (all read-only):
 
-- `get_health_overview(days=7, account=None)`
+- `get_health_overview(days=7, account=None)` — includes 14-day personal baseline `readiness` (`green` / `yellow` / `red`, 0–100 score, baseline deltas, signals, `recommended_intensity`) and optional local `profile` goals
 - `get_daily_detail(date, account=None, include_raw=False)`
 - `list_workouts(days=14, activity_type=None, account=None)`
 - `get_workout_detail(activity_id, account=None, include_splits=True, include_fit=False)`
 - `compare_periods(start_a, end_a, start_b, end_b, account=None)`
 - `list_accounts()`
+
+Native MCP Prompts (`@mcp.prompt()`):
+
+- `daily_readiness` — today's green/yellow/red readiness & recommended intensity
+- `weekly_training_review` — 7-day volume, training load, and recovery trend vs prior week
+- `recovery_check` — focused sleep, stress, Body Battery, resting HR, and HRV fatigue check
+
+## Bundled Health Coach Skill & Goal Profile
+
+- **Optional goal profile**: copy `profile.example.json` to `profile.json` (git-ignored) to share non-sensitive training goals (`goal`, `weekly_sessions_target`, `notes`) with `get_health_overview` and the MCP prompts.
+- **Bundled Skill**: `skills/garmin-health-coach/SKILL.md` provides a ready-to-use coaching workflow for Antigravity (triggers include `"检查我的健康状态"`, `"今天能练多狠"`, `"复盘本周训练"`, `"check my health status"`, `"training readiness"`).
+- **One-command install (MCP + Skill)**:
+
+```powershell
+python scripts/install_connectors.py --client antigravity --repo "<REPO_PATH>" --with-skill --dry-run
+python scripts/install_connectors.py --client antigravity --repo "<REPO_PATH>" --with-skill
+```
+
+The installer backs up any existing `mcp_config.json` and `SKILL.md` with timestamped `.bak` files and preserves all other configured MCP servers.
 
 ## Optional FIT extra
 
