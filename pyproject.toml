@@ -12,6 +12,7 @@ dependencies = [
 
 [project.optional-dependencies]
 china = ["garminconnect>=0.3.0"]
+fit = ["fitparse>=1.2.0"]
 dev = ["pytest>=8", "pytest-asyncio>=0.24"]
 
 [project.scripts]
@@ -27,4 +28,4 @@ packages = ["src/garmin_mcp"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
-pythonpath = ["src"]
+pythonpath = ["src", "tests"]

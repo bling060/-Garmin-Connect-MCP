@@ -11,6 +11,7 @@ from fastmcp import FastMCP
 
 from garmin_mcp.cache import SqliteCache
 from garmin_mcp.config import ACCOUNT_CN, ACCOUNT_GLOBAL, Settings, load_settings
+from garmin_mcp.fit import apply_fit_to_workout, parse_fit_summary
 from garmin_mcp.models import AccountStatus, WorkoutSummary
 from garmin_mcp.normalizer import (
     build_overview,
@@ -22,6 +23,7 @@ from garmin_mcp.normalizer import (
     summarize_period,
     normalize_daily,
 )
+from garmin_mcp.training import training_review_for_period
 from garmin_mcp.providers.base import GarminProvider, GarminProviderError
 from garmin_mcp.providers.china_api import ChinaGarminProvider
 from garmin_mcp.providers.personal_api import GlobalPersonalApiProvider
@@ -190,6 +192,7 @@ class GarminService:
         activity_id: str,
         account: str | None = None,
         include_splits: bool = True,
+        include_fit: bool = False,
     ) -> dict[str, Any]:
         if not str(activity_id).strip():
             raise GarminProviderError("activity_id is required.", code="invalid_argument")
@@ -209,7 +212,38 @@ class GarminService:
                 lambda: provider.get_activity_splits(str(activity_id)),
             )
             result["splits"] = compact_payload(splits)
+        if include_fit:
+            try:
+                fit_summary = await self._fit_summary(name, provider, str(activity_id), start_day)
+            except GarminProviderError as exc:
+                result["fit"] = exc.as_dict()
+            else:
+                result["fit"] = fit_summary
+                apply_fit_to_workout(result["workout"], fit_summary)
         return compact_payload(result)
+
+    async def _fit_summary(
+        self,
+        account: str,
+        provider: GarminProvider,
+        activity_id: str,
+        end_date: str | None,
+    ) -> dict[str, Any]:
+        """Download and parse a FIT summary once, then keep only the compact fields."""
+        key = f"fit:{activity_id}"
+        cached = self.cache.get(account, key)
+        if isinstance(cached, dict):
+            return cached
+        payload = await provider.download_activity_file(activity_id)
+        if not isinstance(payload, (bytes, bytearray)):
+            raise GarminProviderError(
+                "Activity download did not return file bytes.",
+                code="upstream_error",
+                account=account,
+            )
+        summary = parse_fit_summary(bytes(payload))
+        self.cache.set(account, key, summary, end_date=end_date)
+        return summary
 
     async def _period_bundle(self, name: str, provider: GarminProvider, start_s: str, end_s: str):
         dailies = await self._cached(name, f"dailies:{start_s}:{end_s}", end_s, lambda: provider.get_daily_summaries(start_s, end_s))
@@ -235,7 +269,8 @@ class GarminService:
         )
         rows = workouts_raw if isinstance(workouts_raw, list) else []
         workouts = [normalize_workout(row) for row in rows]
-        return summarize_period(overview, workouts)
+        review = training_review_for_period(overview, workouts)
+        return summarize_period(overview, workouts), review
 
     async def compare(
         self,
@@ -250,8 +285,8 @@ class GarminService:
         if start_a > end_a or start_b > end_b:
             raise GarminProviderError("Each period start must be on or before its end.", code="invalid_argument")
         name, provider = self.provider_for(account)
-        summary_a = await self._period_bundle(name, provider, start_a, end_a)
-        summary_b = await self._period_bundle(name, provider, start_b, end_b)
+        summary_a, training_a = await self._period_bundle(name, provider, start_a, end_a)
+        summary_b, training_b = await self._period_bundle(name, provider, start_b, end_b)
         comparison = compare_period_summaries(
             account=name,
             start_a=start_a,
@@ -260,6 +295,8 @@ class GarminService:
             end_b=end_b,
             summary_a=summary_a,
             summary_b=summary_b,
+            training_a=training_a,
+            training_b=training_b,
         )
         return dump_model(comparison)
 
@@ -336,9 +373,10 @@ async def get_workout_detail(
     activity_id: str,
     account: str | None = None,
     include_splits: bool = True,
+    include_fit: bool = False,
 ) -> dict[str, Any]:
-    """On-demand detail for one workout, with optional splits."""
-    return await _safe(get_service().workout_detail(activity_id, account, include_splits))
+    """On-demand detail for one workout. include_fit adds an in-memory FIT summary."""
+    return await _safe(get_service().workout_detail(activity_id, account, include_splits, include_fit))
 
 
 @mcp.tool()
@@ -349,7 +387,7 @@ async def compare_periods(
     end_b: str,
     account: str | None = None,
 ) -> dict[str, Any]:
-    """Compare two date ranges for sleep, HRV, resting HR, steps, and workout volume."""
+    """Compare two date ranges for sleep, HRV, resting HR, steps, workout volume, and training load."""
     return await _safe(get_service().compare(start_a, end_a, start_b, end_b, account))
 
 
