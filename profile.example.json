@@ -1,5 +1,6 @@
 {
   "goal": "bulking",
+  "available_goals": ["bulking", "cutting", "strength"],
   "weekly_sessions_target": 4,
-  "notes": "focus on hypertrophy and recovery, avoid excessive cardio"
+  "notes": "可选目标：bulking（增肌）/ cutting（减脂）/ strength（传统力量训练）"
 }
