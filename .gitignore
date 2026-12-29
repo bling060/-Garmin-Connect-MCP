@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.env
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*tokens*.json
+connect-personal-api-key
+dist/
+build/
+*.egg-info/
