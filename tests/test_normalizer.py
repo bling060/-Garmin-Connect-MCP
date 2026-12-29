@@ -1,7 +1,9 @@
 from garmin_mcp.models import DailySummary, HealthOverview
 from garmin_mcp.normalizer import (
+    build_overview,
     compare_period_summaries,
     meters_to_km,
+    normalize_daily,
     normalize_sleep,
     normalize_workout,
     pace_min_per_km,
@@ -94,3 +96,38 @@ def test_compare_periods_deltas():
     assert result.metrics["hrv_ms"].delta_pct == -10.0
     assert result.metrics["sleep_min"].delta == 20
     assert DailySummary(date="2026-12-01").compact() == {"date": "2026-12-01"}
+
+
+def test_v2_daily_summaries_data_envelope_fixture():
+    """Official /usersummary-service/v2/dailysummaries returns {'data': [...]}."""
+    payload = {
+        "data": [
+            {
+                "calendarDate": "2026-12-27",
+                "movement": {"steps": 7500},
+                "restingHeartRate": 54,
+            },
+            {
+                "calendarDate": "2026-12-28",
+                "movement": {"steps": 9500},
+                "restingHeartRate": 52,
+            },
+        ]
+    }
+    overview = build_overview(
+        account="global",
+        days=2,
+        start_date="2026-12-27",
+        end_date="2026-12-28",
+        dailies=payload,
+        sleeps=[],
+        hrvs=[],
+    )
+    assert [bundle.date for bundle in overview.daily] == ["2026-12-27", "2026-12-28"]
+    assert [bundle.daily.steps for bundle in overview.daily if bundle.daily] == [7500, 9500]
+    assert overview.averages["steps"] == 8500.0
+    assert overview.averages["resting_hr"] == 53.0
+
+    single_day = normalize_daily({"data": [{"calendarDate": "2026-12-28", "movement": {"steps": 123}}]})
+    assert single_day.date == "2026-12-28"
+    assert single_day.steps == 123

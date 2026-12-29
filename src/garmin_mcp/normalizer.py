@@ -106,6 +106,7 @@ def _as_list(data: Any) -> list[Any]:
         return data
     if isinstance(data, dict):
         for key in (
+            "data",
             "dailySummaries",
             "summaries",
             "sleepSummaries",

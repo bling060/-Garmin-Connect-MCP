@@ -133,3 +133,52 @@ async def test_json_token_fallback_with_expires_in():
     provider = GlobalPersonalApiProvider("test-key", client=client, clock=lambda: now)
     assert await provider.search_activities("2026-12-01", "2026-12-07", "running") == []
     await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_all_official_personal_api_paths_match_client():
+    now = time.time()
+    token = _jwt(now + 3600)
+    seen: list[tuple[str, str, dict[str, str]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == TOKEN_PATH:
+            seen.append((request.method, request.url.path, {}))
+            return httpx.Response(200, text=token)
+        seen.append((request.method, request.url.path, dict(request.url.params)))
+        return httpx.Response(200, json={})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = GlobalPersonalApiProvider("test-key", client=client, clock=lambda: now)
+
+    await provider.get_daily_summaries("2026-12-27", "2026-12-28")
+    await provider.get_sleep("2026-12-28")
+    await provider.get_sleep_summaries("2026-12-27", "2026-12-28")
+    await provider.get_hrv("2026-12-28")
+    await provider.get_hrv_summaries("2026-12-27", "2026-12-28")
+    await provider.get_stress("2026-12-27", "2026-12-28")
+    await provider.get_body_battery("2026-12-27", "2026-12-28")
+    await provider.get_heart_rate("2026-12-28")
+    await provider.search_activities("2026-12-27", "2026-12-28", "running", limit=20)
+    await provider.get_activity("12345")
+    await provider.get_activity_splits("12345")
+    await client.aclose()
+
+    assert seen == [
+        ("POST", "/personalapitoken-service/personal-api/personal-api-key/token", {}),
+        ("GET", "/usersummary-service/v2/dailysummaries", {"startDate": "2026-12-27", "endDate": "2026-12-28"}),
+        ("GET", "/sleep-service/sleep/dailySleep", {"date": "2026-12-28"}),
+        ("GET", "/sleep-service/sleep/dailySleepSummariesByDate", {"startDate": "2026-12-27", "endDate": "2026-12-28"}),
+        ("GET", "/hrv-service/hrv/2026-12-28", {}),
+        ("GET", "/hrv-service/hrv/daily/2026-12-27/2026-12-28", {}),
+        ("GET", "/usersummary-service/stats/stress/daily/2026-12-27/2026-12-28", {}),
+        ("GET", "/wellness-service/wellness/bodyBattery/reports/daily", {"startDate": "2026-12-27", "endDate": "2026-12-28"}),
+        ("GET", "/wellness-service/wellness/dailyHeartRate", {"date": "2026-12-28"}),
+        (
+            "GET",
+            "/activitylist-service/activities/search/activities",
+            {"start": "0", "limit": "20", "startDate": "2026-12-27", "endDate": "2026-12-28", "activityType": "running"},
+        ),
+        ("GET", "/activity-service/activity/12345", {}),
+        ("GET", "/activity-service/activity/12345/workouts", {}),
+    ]
