@@ -13,8 +13,10 @@ from garmin_mcp.models import (
     MetricDelta,
     PeriodComparison,
     SleepSummary,
+    TrainingReview,
     WorkoutSummary,
 )
+from garmin_mcp.training import training_review_for_period
 
 HK = ZoneInfo("Asia/Hong_Kong")
 
@@ -358,17 +360,19 @@ def _delta(a: float | None, b: float | None) -> MetricDelta:
 
 
 def summarize_period(overview: HealthOverview, workouts: list[WorkoutSummary]) -> dict[str, float | None]:
-    distance = sum(w.distance_km or 0 for w in workouts)
-    duration = sum(w.duration_min or 0 for w in workouts)
-    return {
+    review = training_review_for_period(overview, workouts)
+    summary: dict[str, float | None] = {
         "sleep_min": overview.averages.get("sleep_min"),
         "hrv_ms": overview.averages.get("hrv_ms"),
         "resting_hr": overview.averages.get("resting_hr"),
         "steps": overview.averages.get("steps"),
-        "workout_count": float(len(workouts)),
-        "workout_distance_km": round(distance, 3),
-        "workout_duration_min": round(duration, 1),
+        "workout_count": float(review.session_count),
+        "workout_distance_km": review.distance_km,
+        "workout_duration_min": review.duration_min,
     }
+    if review.training_load is not None:
+        summary["training_load"] = review.training_load
+    return summary
 
 
 def compare_period_summaries(
@@ -380,14 +384,22 @@ def compare_period_summaries(
     end_b: str,
     summary_a: dict[str, float | None],
     summary_b: dict[str, float | None],
+    training_a: TrainingReview | None = None,
+    training_b: TrainingReview | None = None,
 ) -> PeriodComparison:
     keys = sorted(set(summary_a) | set(summary_b))
     metrics = {key: _delta(summary_a.get(key), summary_b.get(key)) for key in keys}
+    training: dict[str, TrainingReview] = {}
+    if training_a is not None:
+        training["period_a"] = training_a
+    if training_b is not None:
+        training["period_b"] = training_b
     return PeriodComparison(
         account=account,
         period_a={"start": start_a, "end": end_a},
         period_b={"start": start_b, "end": end_b},
         metrics=metrics,
+        training=training,
     )
 
 

@@ -27,6 +27,7 @@ PATH_HEART_RATE = "/wellness-service/wellness/dailyHeartRate"
 PATH_ACTIVITIES = "/activitylist-service/activities/search/activities"
 PATH_ACTIVITY = "/activity-service/activity/{activity_id}"
 PATH_ACTIVITY_WORKOUTS = "/activity-service/activity/{activity_id}/workouts"
+PATH_ACTIVITY_FILE = "/download-service/files/activity/{activity_id}"
 PATH_PROFILE = "/userprofile-service/userprofile/settings"
 
 
@@ -152,12 +153,18 @@ class GlobalPersonalApiProvider(GarminProvider):
             response = await self._get(path, params, token)
         return self._decode(response, path)
 
-    async def _get(self, path: str, params: dict[str, Any] | None, token: str) -> httpx.Response:
+    async def _get(
+        self,
+        path: str,
+        params: dict[str, Any] | None,
+        token: str,
+        accept: str = "application/json",
+    ) -> httpx.Response:
         try:
             return await self._http.get(
                 f"{self._base_url}{path}",
                 params=params,
-                headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+                headers={"Authorization": f"Bearer {token}", "Accept": accept},
             )
         except httpx.HTTPError as exc:
             raise GarminProviderError(
@@ -248,6 +255,55 @@ class GlobalPersonalApiProvider(GarminProvider):
 
     async def get_activity_splits(self, activity_id: str) -> Any:
         return await self.get_json(PATH_ACTIVITY_WORKOUTS.format(activity_id=activity_id))
+
+    def _check_status(self, response: httpx.Response, path: str) -> None:
+        if response.status_code in (401, 403):
+            raise GarminProviderError(
+                "Garmin Personal API authorization failed after refreshing the token. Check the API key.",
+                code="auth_failed",
+                account="global",
+            )
+        if response.status_code == 429:
+            raise GarminProviderError(
+                "Garmin Personal API rate limit reached (HTTP 429). Retry later.",
+                code="rate_limited",
+                account="global",
+            )
+        if response.status_code == 404:
+            raise GarminProviderError(
+                f"Garmin Personal API has no data for {path}.",
+                code="not_found",
+                account="global",
+            )
+        if response.status_code >= 400:
+            raise GarminProviderError(
+                f"Garmin Personal API request failed with HTTP {response.status_code}.",
+                code="upstream_error",
+                account="global",
+            )
+
+    async def get_bytes(self, path: str) -> bytes:
+        """GET a binary body (activity ZIP/FIT). The bytes are not written to disk."""
+        accept = "application/zip, application/octet-stream, */*"
+        token = await self._ensure_token()
+        response = await self._get(path, None, token, accept)
+        if response.status_code == 401:
+            token = await self._ensure_token(force=True)
+            response = await self._get(path, None, token, accept)
+        self._check_status(response, path)
+        if not response.content:
+            raise GarminProviderError(
+                "Garmin activity download was empty.",
+                code="upstream_error",
+                account="global",
+            )
+        return bytes(response.content)
+
+    async def download_activity_file(self, activity_id: str) -> bytes:
+        activity_id = str(activity_id).strip()
+        if not activity_id or any(char in activity_id for char in "/\\") or ".." in activity_id:
+            raise GarminProviderError("activity_id is invalid.", code="invalid_argument", account="global")
+        return await self.get_bytes(PATH_ACTIVITY_FILE.format(activity_id=activity_id))
 
     async def probe_auth(self) -> str:
         try:

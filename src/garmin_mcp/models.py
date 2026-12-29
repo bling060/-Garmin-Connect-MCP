@@ -54,6 +54,26 @@ class WorkoutSummary(CompactModel):
     training_effect: float | None = None
 
 
+class FitSummary(CompactModel):
+    """Session fields read from an activity FIT file. No record streams."""
+
+    sport: str | None = None
+    duration_min: float | None = None
+    distance_km: float | None = None
+    avg_hr: int | None = None
+    max_hr: int | None = None
+    training_effect: float | None = None
+
+
+class TrainingReview(CompactModel):
+    """Volume and load derived from workouts already in memory."""
+
+    distance_km: float = 0.0
+    duration_min: float = 0.0
+    session_count: int = 0
+    training_load: float | None = None
+
+
 class DayBundle(CompactModel):
     date: str
     daily: DailySummary | None = None
@@ -81,6 +101,7 @@ class PeriodComparison(CompactModel):
     period_a: dict[str, str]
     period_b: dict[str, str]
     metrics: dict[str, MetricDelta] = Field(default_factory=dict)
+    training: dict[str, TrainingReview] = Field(default_factory=dict)
 
 
 class AccountStatus(CompactModel):

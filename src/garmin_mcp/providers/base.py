@@ -78,6 +78,14 @@ class GarminProvider(ABC):
     async def get_activity_splits(self, activity_id: str) -> Any:
         raise NotImplementedError
 
+    async def download_activity_file(self, activity_id: str) -> bytes:
+        """Official activity ZIP/FIT bytes. Default providers do not implement this."""
+        raise GarminProviderError(
+            "FIT download is available for the official Personal API (global account) only.",
+            code="unsupported",
+            account=getattr(self, "account", None),
+        )
+
     @abstractmethod
     async def probe_auth(self) -> str:
         """Return a short auth health label without exposing secrets."""

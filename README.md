@@ -13,6 +13,12 @@ uv pip install -e ".[dev,china]"
 copy .env.example .env
 ```
 
+FIT summaries are optional and are not required to run the server:
+
+```powershell
+uv pip install -e ".[fit]"
+```
+
 If `uv` is not installed, use Python 3.12+:
 
 ```powershell
@@ -34,7 +40,7 @@ py -3.12 -m venv .venv
 | `MCP_TRANSPORT` | `stdio` (default) or `streamable-http`. |
 | `MCP_HTTP_BEARER_TOKEN` | Required when transport is `streamable-http`. |
 
-Never commit `.env`, token files, or `*.db`.
+Never commit `.env`, token files, `*.db`, or `*.fit`.
 
 ## Run
 
@@ -47,9 +53,28 @@ Tools (all read-only):
 - `get_health_overview(days=7, account=None)`
 - `get_daily_detail(date, account=None, include_raw=False)`
 - `list_workouts(days=14, activity_type=None, account=None)`
-- `get_workout_detail(activity_id, account=None, include_splits=True)`
+- `get_workout_detail(activity_id, account=None, include_splits=True, include_fit=False)`
 - `compare_periods(start_a, end_a, start_b, end_b, account=None)`
 - `list_accounts()`
+
+## Optional FIT extra
+
+Install `fitparse` only when you want FIT session summaries:
+
+```powershell
+uv pip install -e ".[fit]"
+```
+
+`get_workout_detail(..., include_fit=True)` downloads `GET /download-service/files/activity/{activity_id}` into memory. That endpoint returns a ZIP. The server reads the session summary and keeps sport, duration, distance, average heart rate, max heart rate, and training effect. It does not write the FIT or ZIP file to disk, and the default call (`include_fit=False`) does not download one. Without the extra, the JSON workout is still returned and the `fit` field says `missing_dependency`.
+
+`compare_periods` adds a training review computed from workouts already cached for those dates. There is no extra Garmin call. Each period includes:
+
+- `distance_km`
+- `duration_min`
+- `session_count`
+- `training_load`, the sum of `duration_min * (avg_hr / resting_hr)` for sessions where duration and both heart rates exist
+
+Resting heart rate is that day's cached daily value when it exists, otherwise the period average. Pass a 7-day range for a weekly bulking or training review. `training_load` is also included in the period deltas.
 
 `account` is `global` or `cn`.
 
@@ -70,6 +95,7 @@ Token: `POST /personalapitoken-service/personal-api/personal-api-key/token` with
 - `GET /activitylist-service/activities/search/activities`
 - `GET /activity-service/activity/{activity_id}`
 - `GET /activity-service/activity/{activity_id}/workouts`
+- `GET /download-service/files/activity/{activity_id}` (optional FIT ZIP; in memory only)
 - `GET /userprofile-service/userprofile/settings` (auth probe)
 
 ## MCP client config
