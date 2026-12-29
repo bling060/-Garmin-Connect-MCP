@@ -120,16 +120,16 @@ def test_dynamic_timezone_and_local_timestamp_without_double_offset():
     assert sleep_local_only.start_time == "2026-12-29T01:00:00+08:00"
     assert sleep_local_only.end_time == "2026-12-29T08:00:00+08:00"
 
-    # Garmin 伪 epoch Local 毫秒值（与 GMT 相差 8 小时）也应还原正确墙钟时间
+    # Garmin 伪 epoch Local 毫秒值（与 GMT 相差 8 小时，合成时间 2026-12-29T00:00:00+08:00）
     sleep_local_ms = normalize_sleep(
         {
             "calendarDate": "2026-12-29",
-            "sleepTimeSeconds": 22794,
-            "sleepStartTimestampLocal": 1798506552000,
+            "sleepTimeSeconds": 25200,
+            "sleepStartTimestampLocal": 1798502400000,
         },
         timezone_name="Asia/Hong_Kong",
     )
-    assert sleep_local_ms.start_time == "2026-12-29T01:09:12+08:00"
+    assert sleep_local_ms.start_time == "2026-12-29T00:00:00+08:00"
 
     # 运动 Local 时间按目标时区标记，不写死 +08:00
     workout = normalize_workout(
@@ -144,50 +144,50 @@ def test_extended_fields_empty_date_filtering_and_safe_list_truncation():
         {
             "calendarDate": "2026-12-29",
             "movement": {
-                "steps": {"value": 3620, "goal": 9380, "distanceInMeters": 2849.0},
-                "floorsAscended": {"value": 15},
+                "steps": {"value": 8000, "goal": 10000, "distanceInMeters": 6400.0},
+                "floorsAscended": {"value": 10},
             },
-            "heartRate": {"minValue": 59, "maxValue": 117, "restingValue": 62},
+            "heartRate": {"minValue": 50, "maxValue": 140, "restingValue": 55},
             "intensityMinutes": {"moderate": 30, "vigorous": 15},
-            "stress": {"avgLevel": 29, "maxLevel": 90, "restProportion": 0.51, "highStressProportion": 0.01},
-            "respiration": {"avgValue": 15},
+            "stress": {"avgLevel": 28, "maxLevel": 80, "restProportion": 0.55, "highStressProportion": 0.02},
+            "respiration": {"avgValue": 14},
         }
     )
-    assert daily.steps_goal == 9380
-    assert daily.floors_ascended == 15
-    assert daily.hr_min == 59
-    assert daily.hr_max == 117
+    assert daily.steps_goal == 10000
+    assert daily.floors_ascended == 10
+    assert daily.hr_min == 50
+    assert daily.hr_max == 140
     assert daily.moderate_intensity_min == 30
     assert daily.vigorous_intensity_min == 15
-    assert daily.respiration_avg == 15.0
-    assert daily.stress_rest_pct == 51.0
-    assert daily.stress_high_pct == 1.0
+    assert daily.respiration_avg == 14.0
+    assert daily.stress_rest_pct == 55.0
+    assert daily.stress_high_pct == 2.0
 
     sleep = normalize_sleep(
         {
             "calendarDate": "2026-12-29",
-            "sleepTimeSeconds": 22800,
-            "awakeCount": 2,
-            "avgHeartRate": 66.0,
-            "avgSleepStress": 14.0,
+            "sleepTimeSeconds": 25200,
+            "awakeCount": 1,
+            "avgHeartRate": 58.0,
+            "avgSleepStress": 12.0,
             "averageRespirationValue": 14.0,
             "sleepScores": {
-                "overall": {"value": 74},
-                "deepPercentage": {"value": 32},
-                "remPercentage": {"value": 13},
+                "overall": {"value": 80},
+                "deepPercentage": {"value": 25},
+                "remPercentage": {"value": 20},
             },
-            "sleepNeed": {"actual": 530},
-            "nextSleepNeed": {"actual": 520},
+            "sleepNeed": {"actual": 480},
+            "nextSleepNeed": {"actual": 490},
         }
     )
-    assert sleep.deep_pct == 32
-    assert sleep.rem_pct == 13
-    assert sleep.awake_count == 2
-    assert sleep.avg_hr == 66.0
-    assert sleep.avg_stress == 14.0
+    assert sleep.deep_pct == 25
+    assert sleep.rem_pct == 20
+    assert sleep.awake_count == 1
+    assert sleep.avg_hr == 58.0
+    assert sleep.avg_stress == 12.0
     assert sleep.avg_respiration == 14.0
-    assert sleep.sleep_need_min == 530
-    assert sleep.next_sleep_need_min == 520
+    assert sleep.sleep_need_min == 480
+    assert sleep.next_sleep_need_min == 490
 
     # 空壳日期 2026-12-16 应被过滤
     overview = build_overview(
@@ -195,7 +195,7 @@ def test_extended_fields_empty_date_filtering_and_safe_list_truncation():
         days=2,
         start_date="2026-12-16",
         end_date="2026-12-29",
-        dailies=[{"calendarDate": "2026-12-16"}, {"calendarDate": "2026-12-29", "totalSteps": 3620}],
+        dailies=[{"calendarDate": "2026-12-16"}, {"calendarDate": "2026-12-29", "totalSteps": 8000}],
         sleeps=[{"calendarDate": "2026-12-16"}],
         hrvs=[],
     )
@@ -478,3 +478,50 @@ def test_http_healthz_and_rate_limit():
         assert client.post("/mcp", json={}).status_code == 401
         limited = client.post("/mcp", json={})
         assert limited.status_code == 429
+
+
+@pytest.mark.asyncio
+async def test_include_raw_strips_pii_identifiers(tmp_path: Path):
+    class _PiiProvider(_SmartProvider):
+        async def get_daily_summaries(self, start_date: str, end_date: str):
+            return {
+                "data": [
+                    {
+                        "uuid": "00000000-0000-0000-0000-000000000001",
+                        "userProfilePk": 12345678,
+                        "calendarDate": start_date,
+                        "movement": {"steps": {"value": 8000}},
+                        "bodyBattery": {
+                            "maxValue": 85,
+                            "activityEvents": [{"eventType": "SLEEP", "deviceId": 99887766}],
+                        },
+                    }
+                ]
+            }
+
+        async def get_sleep(self, calendar_date: str):
+            return {
+                "userProfilePK": 12345678,
+                "calendarDate": calendar_date,
+                "sleepTimeSeconds": 27000,
+                "sleepNeed": {"userProfilePk": 12345678, "deviceId": 99887766, "actual": 480},
+            }
+
+        async def get_activity_splits(self, activity_id: str):
+            return {"ownerFullName": "Test User", "email": "u@example.com", "lapDTOs": [{"lap": 1}]}
+
+    settings = Settings(personal_api_key="k", default_account="global", cache_db=tmp_path / "cache.db")
+    service = GarminService(settings, providers={"global": _PiiProvider()}, cache=SqliteCache(settings.cache_db))
+
+    detail = await service.daily_detail("2026-12-28", account="global", include_raw=True)
+    raw_text = json.dumps(detail["raw"])
+    for forbidden in ("userProfilePk", "userProfilePK", "deviceId", "uuid", "12345678", "99887766"):
+        assert forbidden not in raw_text
+    assert detail["raw"]["sleep"]["sleepNeed"]["actual"] == 480
+
+    workout = await service.workout_detail("1", account="global", include_splits=True)
+    splits_text = json.dumps(workout["splits"])
+    assert "ownerFullName" not in splits_text
+    assert "u@example.com" not in splits_text
+    assert workout["splits"]["lapDTOs"] == [{"lap": 1}]
+    await service.aclose()

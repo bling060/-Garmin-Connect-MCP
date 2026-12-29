@@ -31,6 +31,7 @@ from garmin_mcp.normalizer import (
     normalize_daily,
     normalize_sleep,
     normalize_workout,
+    sanitize_raw_payload,
     summarize_period,
 )
 from garmin_mcp.providers.base import GarminProvider, GarminProviderError
@@ -641,7 +642,7 @@ class GarminService:
         if warnings:
             result["warnings"] = warnings
         if include_raw:
-            result["raw"] = compact_payload(
+            result["raw"] = sanitize_raw_payload(
                 {
                     "daily": daily_raw,
                     "sleep": sleep_raw,
@@ -738,7 +739,7 @@ class GarminService:
                 if w_splits:
                     warnings.append(w_splits)
                 elif splits is not None:
-                    result["splits"] = compact_payload(splits)
+                    result["splits"] = sanitize_raw_payload(splits)
             if include_fit:
                 fit_res = done[idx]
                 result["fit"] = fit_res

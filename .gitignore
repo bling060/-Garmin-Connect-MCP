@@ -9,8 +9,14 @@ profile.json
 *.db-wal
 *.sqlite
 *.fit
+*.bak
+*.log
+.DS_Store
 *tokens*.json
 connect-personal-api-key
 dist/
 build/
 *.egg-info/
+# 本地 Orca 平行开发 worktree 目录（避免误提交）
+eelpout/
+kelpie/

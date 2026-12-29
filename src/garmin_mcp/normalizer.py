@@ -38,6 +38,29 @@ _RAW_ARRAY_HINTS = (
     "geo",
 )
 
+# 原始载荷中需要剔除的账号/设备 PII 标识符（全部按小写比对）
+_PII_KEY_NAMES = frozenset(
+    {
+        "userprofilepk",
+        "user_profile_pk",
+        "deviceid",
+        "device_id",
+        "uuid",
+        "ownerid",
+        "ownerfullname",
+        "ownerdisplayname",
+        "ownerprofileimageurl",
+        "ownerprofileimageurlsmall",
+        "ownerprofileimageurlmedium",
+        "ownerprofileimageurllarge",
+        "email",
+        "emailaddress",
+        "username",
+        "displayname",
+        "fullname",
+    }
+)
+
 
 def _zone(timezone_name: str | None = None) -> ZoneInfo:
     if not timezone_name:
@@ -99,8 +122,26 @@ def strip_raw_arrays(value: Any) -> Any:
     return value
 
 
+def strip_pii_fields(value: Any) -> Any:
+    """递归移除原始 Garmin 载荷中的账号 ID、设备 ID、UUID 与邮箱等个人识别字段。"""
+    if isinstance(value, dict):
+        return {
+            key: strip_pii_fields(item)
+            for key, item in value.items()
+            if str(key).lower() not in _PII_KEY_NAMES
+        }
+    if isinstance(value, list):
+        return [strip_pii_fields(item) for item in value]
+    return value
+
+
 def compact_payload(value: Any) -> Any:
     return strip_nulls(strip_raw_arrays(value))
+
+
+def sanitize_raw_payload(value: Any) -> Any:
+    """对 include_raw 等原始透传载荷执行 PII 脱敏、采样数组裁剪与空值清理。"""
+    return strip_nulls(strip_raw_arrays(strip_pii_fields(value)))
 
 
 def _first(data: Any, *keys: str) -> Any:
