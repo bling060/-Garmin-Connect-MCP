@@ -1,4 +1,4 @@
-"""Environment configuration and multi-account registry."""
+"""环境变量配置加载与多账号注册表。"""
 
 from __future__ import annotations
 
@@ -8,34 +8,77 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from garmin_mcp.models import GoalProfile
-from garmin_mcp.providers.personal_api import BASE_URL_COM, resolve_personal_api_base_url
+from garmin_mcp.providers.personal_api import BASE_URL_CN, BASE_URL_COM, resolve_personal_api_base_url
 
 ACCOUNT_GLOBAL = "global"
 ACCOUNT_CN = "cn"
 KNOWN_ACCOUNTS = (ACCOUNT_GLOBAL, ACCOUNT_CN)
 
 
+def _project_root() -> Path:
+    """返回源码包对应的项目根目录。"""
+    return Path(__file__).resolve().parents[2]
+
+
+def _parse_env_value(raw: str) -> str:
+    """解析 .env 值：支持引号包裹与非引号内 # 行内注释剥离。"""
+    text = raw.strip()
+    if not text:
+        return ""
+    if text[0] in ("'", '"'):
+        quote = text[0]
+        chars: list[str] = []
+        escaped = False
+        for ch in text[1:]:
+            if escaped:
+                chars.append(ch)
+                escaped = False
+                continue
+            if quote == '"' and ch == "\\":
+                escaped = True
+                continue
+            if ch == quote:
+                return "".join(chars)
+            chars.append(ch)
+        return "".join(chars)
+    # 非引号值：剥离行内注释（保留 URL 或无空格前置的字符，仅处理前导空白 + # 或首字符 #）
+    for idx, ch in enumerate(text):
+        if ch == "#" and (idx == 0 or text[idx - 1].isspace()):
+            return text[:idx].strip()
+    return text
+
+
 def _load_dotenv(path: Path) -> None:
-    """Load KEY=VALUE pairs from a local .env without overriding real env vars."""
+    """从本地 .env 加载 KEY=VALUE，不覆盖已存在的进程环境变量。"""
     if not path.is_file():
         return
     try:
-        text = path.read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8-sig")
     except OSError:
         return
     for raw in text.splitlines():
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
+        if line.startswith("export ") and "=" in line[7:]:
+            line = line[7:].strip()
         key, value = line.split("=", 1)
         key = key.strip()
-        value = value.strip().strip("'").strip('"')
+        parsed = _parse_env_value(value)
         if key and key not in os.environ:
-            os.environ[key] = value
+            os.environ[key] = parsed
 
 
 def _env(name: str, default: str = "") -> str:
     return os.environ.get(name, default).strip()
+
+
+def _resolve_path(raw: str, base_dir: Path | None) -> Path:
+    """将默认相对路径锚定到配置基目录，避免因启动 CWD 不同导致静默失配。"""
+    path = Path(raw)
+    if path.is_absolute() or base_dir is None:
+        return path
+    return base_dir / path
 
 
 @dataclass(frozen=True)
@@ -51,6 +94,7 @@ class Settings:
     personal_api_key: str | None = field(default=None, repr=False)
     personal_api_region: str = "com"
     personal_api_base_url: str = BASE_URL_COM
+    cn_personal_api_key: str | None = field(default=None, repr=False)
     cn_email: str | None = field(default=None, repr=False)
     cn_password: str | None = field(default=None, repr=False)
     cn_token_path: Path = Path("./garmin_cn_tokens.json")
@@ -58,6 +102,8 @@ class Settings:
     timezone: str = "Asia/Hong_Kong"
     cache_db: Path = Path("./garmin_cache.db")
     cache_ttl_seconds: int = 600
+    cache_recent_days: int = 3
+    cache_recent_ttl_seconds: int = 1800
     profile_path: Path = Path("./profile.json")
     transport: str = "stdio"
     http_bearer_token: str | None = field(default=None, repr=False)
@@ -66,8 +112,27 @@ class Settings:
 
     def accounts(self) -> list[AccountConfig]:
         global_configured = bool(self.personal_api_key)
+        cn_official_configured = bool(self.cn_personal_api_key)
         cn_token_exists = self.cn_token_path.is_file()
-        cn_configured = bool(self.cn_email and self.cn_password) or cn_token_exists
+        cn_fallback_configured = bool(self.cn_email and self.cn_password) or cn_token_exists
+        if cn_official_configured:
+            cn_account = AccountConfig(
+                name=ACCOUNT_CN,
+                provider_type="official_personal_api",
+                configured=True,
+                detail=f"GARMIN_CN_PERSONAL_API_KEY is set ({BASE_URL_CN})",
+            )
+        else:
+            cn_account = AccountConfig(
+                name=ACCOUNT_CN,
+                provider_type="garminconnect_cn",
+                configured=cn_fallback_configured,
+                detail=(
+                    "China credentials or saved token file present"
+                    if cn_fallback_configured
+                    else "GARMIN_CN_PERSONAL_API_KEY, GARMIN_CN_EMAIL/GARMIN_CN_PASSWORD, and token file are missing"
+                ),
+            )
         return [
             AccountConfig(
                 name=ACCOUNT_GLOBAL,
@@ -79,16 +144,7 @@ class Settings:
                     else "GARMIN_PERSONAL_API_KEY is missing"
                 ),
             ),
-            AccountConfig(
-                name=ACCOUNT_CN,
-                provider_type="garminconnect_cn",
-                configured=cn_configured,
-                detail=(
-                    "China credentials or saved token file present"
-                    if cn_configured
-                    else "GARMIN_CN_EMAIL/GARMIN_CN_PASSWORD and token file are missing"
-                ),
-            ),
+            cn_account,
         ]
 
     def resolve_account(self, account: str | None) -> str:
@@ -109,18 +165,31 @@ class Settings:
 
 
 def load_settings(env_file: str | Path | None = ".env") -> Settings:
+    base_dir: Path | None = None
     if env_file is not None:
-        _load_dotenv(Path(env_file))
-    ttl_raw = _env("GARMIN_CACHE_TTL_SECONDS", "600")
-    try:
-        ttl = int(ttl_raw)
-    except ValueError:
-        ttl = 600
-    port_raw = _env("MCP_HTTP_PORT", "8765")
-    try:
-        port = int(port_raw)
-    except ValueError:
-        port = 8765
+        candidate = Path(env_file)
+        if candidate.is_file():
+            _load_dotenv(candidate)
+            base_dir = candidate.resolve().parent
+        elif str(env_file) == ".env":
+            # 若当前工作目录未找到 .env，回退查找项目根目录下的 .env
+            root_env = _project_root() / ".env"
+            if root_env.is_file():
+                _load_dotenv(root_env)
+                base_dir = root_env.parent
+
+    def _int_env(name: str, default: int, minimum: int = 0) -> int:
+        raw = _env(name, str(default))
+        try:
+            return max(minimum, int(raw))
+        except ValueError:
+            return default
+
+    ttl = _int_env("GARMIN_CACHE_TTL_SECONDS", 600, minimum=0)
+    recent_days = _int_env("GARMIN_CACHE_RECENT_DAYS", 3, minimum=1)
+    recent_ttl = _int_env("GARMIN_CACHE_RECENT_TTL_SECONDS", 1800, minimum=0)
+    port = _int_env("MCP_HTTP_PORT", 8765, minimum=1)
+
     default_account = _env("GARMIN_DEFAULT_ACCOUNT", ACCOUNT_GLOBAL).lower() or ACCOUNT_GLOBAL
     if default_account not in KNOWN_ACCOUNTS:
         default_account = ACCOUNT_GLOBAL
@@ -135,14 +204,17 @@ def load_settings(env_file: str | Path | None = ".env") -> Settings:
         personal_api_key=_env("GARMIN_PERSONAL_API_KEY") or None,
         personal_api_region=personal_api_region,
         personal_api_base_url=personal_api_base_url,
+        cn_personal_api_key=_env("GARMIN_CN_PERSONAL_API_KEY") or None,
         cn_email=_env("GARMIN_CN_EMAIL") or None,
         cn_password=_env("GARMIN_CN_PASSWORD") or None,
-        cn_token_path=Path(_env("GARMIN_CN_TOKEN_PATH", "./garmin_cn_tokens.json") or "./garmin_cn_tokens.json"),
+        cn_token_path=_resolve_path(_env("GARMIN_CN_TOKEN_PATH", "./garmin_cn_tokens.json") or "./garmin_cn_tokens.json", base_dir),
         default_account=default_account,
         timezone=_env("GARMIN_TIMEZONE", "Asia/Hong_Kong") or "Asia/Hong_Kong",
-        cache_db=Path(_env("GARMIN_CACHE_DB", "./garmin_cache.db") or "./garmin_cache.db"),
-        cache_ttl_seconds=max(0, ttl),
-        profile_path=Path(_env("GARMIN_PROFILE_PATH", "./profile.json") or "./profile.json"),
+        cache_db=_resolve_path(_env("GARMIN_CACHE_DB", "./garmin_cache.db") or "./garmin_cache.db", base_dir),
+        cache_ttl_seconds=ttl,
+        cache_recent_days=recent_days,
+        cache_recent_ttl_seconds=recent_ttl,
+        profile_path=_resolve_path(_env("GARMIN_PROFILE_PATH", "./profile.json") or "./profile.json", base_dir),
         transport=transport,
         http_bearer_token=_env("MCP_HTTP_BEARER_TOKEN") or None,
         http_host=_env("MCP_HTTP_HOST", "127.0.0.1") or "127.0.0.1",
@@ -151,7 +223,7 @@ def load_settings(env_file: str | Path | None = ".env") -> Settings:
 
 
 def load_goal_profile(path: str | Path | None) -> GoalProfile | None:
-    """Load non-sensitive goal fields from an optional local profile.json."""
+    """从可选本地 profile.json 读取非敏感训练目标配置。"""
     if path is None:
         return None
     profile_file = Path(path)

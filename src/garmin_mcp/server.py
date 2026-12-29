@@ -1,34 +1,59 @@
-"""FastMCP server exposing six read-only intent tools."""
+"""FastMCP 只读健康数据服务：提供 6 个意图驱动工具、并发拉取、单日缓存与 404 容错降级。"""
 
 from __future__ import annotations
 
+import asyncio
+import atexit
 import hmac
+import inspect
+import logging
+import sys
+import time
+from collections import deque
 from datetime import date, datetime, timedelta
 from typing import Any
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastmcp import FastMCP
 
+from garmin_mcp import __version__
 from garmin_mcp.cache import SqliteCache
 from garmin_mcp.config import ACCOUNT_CN, ACCOUNT_GLOBAL, Settings, load_goal_profile, load_settings
 from garmin_mcp.fit import apply_fit_to_workout, parse_fit_summary
 from garmin_mcp.models import AccountStatus, DayBundle, GoalProfile, WorkoutSummary
 from garmin_mcp.normalizer import (
+    as_record_list,
     build_overview,
-    compare_period_summaries,
     compact_payload,
+    compare_period_summaries,
     dump_model,
+    extract_date_from_raw,
+    normalize_daily,
     normalize_sleep,
     normalize_workout,
     summarize_period,
-    normalize_daily,
 )
-from garmin_mcp.training import compute_readiness, training_review_for_period
 from garmin_mcp.providers.base import GarminProvider, GarminProviderError
 from garmin_mcp.providers.china_api import ChinaGarminProvider
 from garmin_mcp.providers.personal_api import GlobalPersonalApiProvider
+from garmin_mcp.training import compute_readiness, training_review_for_period
+
+# 日志输出到 stderr，绝不干扰 stdio MCP 协议流，且严禁记录凭证
+logger = logging.getLogger("garmin_mcp")
+if not logger.handlers:
+    _handler = logging.StreamHandler(sys.stderr)
+    _handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+    logger.addHandler(_handler)
+    logger.setLevel(logging.WARNING)
 
 mcp = FastMCP("garmin-connect-mcp")
+
+_READ_ONLY_ANNOTATIONS = {
+    "readOnlyHint": True,
+    "destructiveHint": False,
+    "idempotentHint": True,
+    "openWorldHint": True,
+}
 
 
 def _parse_date(value: str, field: str) -> date:
@@ -42,7 +67,46 @@ def _parse_date(value: str, field: str) -> date:
 
 
 def _today(tz_name: str) -> date:
-    return datetime.now(ZoneInfo(tz_name)).date()
+    try:
+        tz = ZoneInfo(tz_name)
+    except ZoneInfoNotFoundError:
+        tz = ZoneInfo("Asia/Hong_Kong")
+    return datetime.now(tz).date()
+
+
+def _date_list(start: date, end: date) -> list[str]:
+    days: list[str] = []
+    cursor = start
+    while cursor <= end:
+        days.append(cursor.isoformat())
+        cursor += timedelta(days=1)
+    return days
+
+
+def _merge_date_ranges(missing_days: list[str]) -> list[tuple[str, str]]:
+    """将有序缺失日期列表合并为最少的连续闭区间，降低上游请求次数。"""
+    if not missing_days:
+        return []
+    ordered = sorted(date.fromisoformat(d) for d in set(missing_days))
+    ranges: list[tuple[str, str]] = []
+    seg_start = ordered[0]
+    seg_end = ordered[0]
+    for cur in ordered[1:]:
+        if cur == seg_end + timedelta(days=1):
+            seg_end = cur
+        else:
+            ranges.append((seg_start.isoformat(), seg_end.isoformat()))
+            seg_start = seg_end = cur
+    ranges.append((seg_start.isoformat(), seg_end.isoformat()))
+    return ranges
+
+
+def _supports_start_offset(provider: GarminProvider) -> bool:
+    try:
+        sig = inspect.signature(provider.search_activities)
+    except (TypeError, ValueError):
+        return False
+    return "start" in sig.parameters
 
 
 class GarminService:
@@ -57,6 +121,8 @@ class GarminService:
         self.cache = cache or SqliteCache(
             settings.cache_db,
             ttl_seconds=settings.cache_ttl_seconds,
+            recent_days=settings.cache_recent_days,
+            recent_ttl_seconds=settings.cache_recent_ttl_seconds,
             timezone=settings.timezone,
         )
         self._providers = providers if providers is not None else self._build_providers()
@@ -67,13 +133,28 @@ class GarminService:
             providers[ACCOUNT_GLOBAL] = GlobalPersonalApiProvider(
                 self.settings.personal_api_key,
                 base_url=self.settings.personal_api_base_url,
+                account=ACCOUNT_GLOBAL,
             )
-        providers[ACCOUNT_CN] = ChinaGarminProvider(
-            self.settings.cn_email,
-            self.settings.cn_password,
-            self.settings.cn_token_path,
-        )
+        if self.settings.cn_personal_api_key:
+            providers[ACCOUNT_CN] = GlobalPersonalApiProvider(
+                self.settings.cn_personal_api_key,
+                region="cn",
+                account=ACCOUNT_CN,
+            )
+        else:
+            providers[ACCOUNT_CN] = ChinaGarminProvider(
+                self.settings.cn_email,
+                self.settings.cn_password,
+                self.settings.cn_token_path,
+            )
         return providers
+
+    def _cn_is_usable(self) -> bool:
+        return bool(
+            self.settings.cn_personal_api_key
+            or self.settings.cn_token_path.is_file()
+            or (self.settings.cn_email and self.settings.cn_password)
+        )
 
     def provider_for(self, account: str | None) -> tuple[str, GarminProvider]:
         try:
@@ -82,109 +163,340 @@ class GarminService:
             raise GarminProviderError(str(exc), code="invalid_argument") from exc
         provider = self._providers.get(name)
         if provider is None:
+            # 当未显式指定账号且默认 global 未配置时，若 cn 可用则平滑回退
+            if account is None and name == ACCOUNT_GLOBAL:
+                cn = self._providers.get(ACCOUNT_CN)
+                if cn is not None and self._cn_is_usable():
+                    return ACCOUNT_CN, cn
             raise GarminProviderError(
                 f"Account '{name}' is not configured.",
                 code="not_configured",
                 account=name,
             )
-        if name == ACCOUNT_GLOBAL and not self.settings.personal_api_key and account is None:
-            # Default global is missing; fall back to cn only when cn can be used.
-            cn = self._providers.get(ACCOUNT_CN)
-            if cn is not None and (self.settings.cn_token_path.is_file() or (self.settings.cn_email and self.settings.cn_password)):
-                return ACCOUNT_CN, cn
-        if name == ACCOUNT_GLOBAL and not self.settings.personal_api_key and ACCOUNT_GLOBAL in self._providers:
-            pass
         return name, provider
 
-    async def _cached(self, account: str, key: str, end_date: str | None, loader) -> Any:
-        hit = self.cache.get(account, key)
-        if hit is not None:
-            return hit
-        value = await loader()
-        self.cache.set(account, key, value, end_date=end_date)
-        return value
+    async def aclose(self) -> None:
+        """优雅释放 HTTP 客户端与 SQLite 连接。"""
+        for provider in self._providers.values():
+            try:
+                await provider.aclose()
+            except Exception:  # noqa: BLE001
+                logger.warning("Failed to close provider %s cleanly.", getattr(provider, "account", "unknown"))
+        try:
+            self.cache.close()
+        except Exception:  # noqa: BLE001
+            logger.warning("Failed to close SQLite cache cleanly.")
 
-    def _cached_recent_workouts(self, account: str, end: date) -> list[WorkoutSummary]:
-        """Read cached workouts from memory/SQLite without making an extra Garmin request."""
-        for window in (7, 14):
-            start_s = (end - timedelta(days=window - 1)).isoformat()
-            end_s = end.isoformat()
-            cached = self.cache.get(account, f"workouts:{start_s}:{end_s}:")
-            if isinstance(cached, list):
-                return [normalize_workout(row) for row in cached]
-            if isinstance(cached, dict) and isinstance(cached.get("activities"), list):
-                return [normalize_workout(row) for row in cached["activities"]]
-        return []
-
-    async def _baseline_history(
+    async def _cached(
         self,
-        name: str,
-        provider: GarminProvider,
+        account: str,
+        key: str,
+        end_date: str | None,
+        loader,
+        *,
+        refresh: bool = False,
+        allow_not_found: bool = False,
+        label: str | None = None,
+    ) -> tuple[Any, str | None]:
+        if not refresh:
+            hit = self.cache.get(account, key)
+            if hit is not None:
+                return hit, None
+        try:
+            value = await loader()
+        except GarminProviderError as exc:
+            if allow_not_found and exc.code == "not_found":
+                return None, f"{label or key}: no data available (404)"
+            raise
+        self.cache.set(account, key, value, end_date=end_date)
+        return value, None
+
+    async def _fetch_daily_range(
+        self,
+        account: str,
+        namespace: str,
         start: date,
         end: date,
-        current_bundles: list[DayBundle],
-    ) -> list[DayBundle]:
-        """Build a 14-day window of history without extra requests when days >= 14."""
-        target_start = end - timedelta(days=13)
-        if target_start >= start:
-            return list(current_bundles)
-        prior_end = start - timedelta(days=1)
-        prior_start_s = target_start.isoformat()
-        prior_end_s = prior_end.isoformat()
-        try:
-            prior_dailies = await self._cached(
-                name,
-                f"dailies:{prior_start_s}:{prior_end_s}",
-                prior_end_s,
-                lambda: provider.get_daily_summaries(prior_start_s, prior_end_s),
-            )
-            prior_sleeps = await self._cached(
-                name,
-                f"sleeps:{prior_start_s}:{prior_end_s}",
-                prior_end_s,
-                lambda: provider.get_sleep_summaries(prior_start_s, prior_end_s),
-            )
-            prior_hrvs = await self._cached(
-                name,
-                f"hrv:{prior_start_s}:{prior_end_s}",
-                prior_end_s,
-                lambda: provider.get_hrv_summaries(prior_start_s, prior_end_s),
-            )
-        except Exception:
-            return list(current_bundles)
-        prior_overview = build_overview(
-            account=name,
-            days=(prior_end - target_start).days + 1,
-            start_date=prior_start_s,
-            end_date=prior_end_s,
-            dailies=prior_dailies,
-            sleeps=prior_sleeps,
-            hrvs=prior_hrvs,
-        )
-        by_date = {bundle.date: bundle for bundle in prior_overview.daily}
-        for bundle in current_bundles:
-            by_date[bundle.date] = bundle
-        return [by_date[d] for d in sorted(by_date)]
+        fetcher,
+        *,
+        refresh: bool = False,
+        allow_not_found: bool = False,
+    ) -> tuple[list[Any], list[str]]:
+        """按单日粒度读写缓存，将缺失日期合并成最小连续子区间并发回源拉取。"""
+        days = _date_list(start, end)
+        cached_map: dict[str, Any] = {} if refresh else self.cache.get_days(account, namespace, days)
+        missing = [day for day in days if day not in cached_map]
+        warnings: list[str] = []
 
-    async def health_overview(self, days: int = 7, account: str | None = None) -> dict[str, Any]:
-        days = max(1, min(int(days), 90))
-        name, provider = self.provider_for(account)
-        end = _today(self.settings.timezone)
-        start = end - timedelta(days=days - 1)
+        if missing:
+            segments = _merge_date_ranges(missing)
+
+            async def _load_segment(seg_s: str, seg_e: str) -> tuple[str, str, Any, str | None]:
+                try:
+                    raw = await fetcher(seg_s, seg_e)
+                    return seg_s, seg_e, raw, None
+                except GarminProviderError as exc:
+                    if allow_not_found and exc.code == "not_found":
+                        return seg_s, seg_e, None, f"{namespace}: no data for {seg_s}..{seg_e} (404)"
+                    raise
+
+            results = await asyncio.gather(*(_load_segment(seg_s, seg_e) for seg_s, seg_e in segments))
+            fetched_by_day: dict[str, Any] = {}
+            unindexed_rows: list[Any] = []
+            for _seg_s, _seg_e, raw, warning in results:
+                if warning:
+                    warnings.append(warning)
+                    continue
+                for row in as_record_list(raw):
+                    row_day = extract_date_from_raw(row)
+                    if row_day:
+                        fetched_by_day[row_day] = row
+                    else:
+                        unindexed_rows.append(row)
+            if fetched_by_day:
+                self.cache.set_days(account, namespace, fetched_by_day)
+                cached_map.update(fetched_by_day)
+            if unindexed_rows:
+                ordered = [cached_map[d] for d in days if d in cached_map]
+                return ordered + unindexed_rows, warnings
+
+        ordered_rows = [cached_map[d] for d in days if d in cached_map]
+        return ordered_rows, warnings
+
+    def _resolve_date_range(
+        self,
+        *,
+        days: int,
+        start_date: str | None,
+        end_date: str | None,
+        max_days: int,
+    ) -> tuple[date, date]:
+        today = _today(self.settings.timezone)
+        clamped_days = max(1, min(int(days), max_days))
+        if start_date and end_date:
+            start = _parse_date(start_date, "start_date")
+            end = _parse_date(end_date, "end_date")
+        elif start_date:
+            start = _parse_date(start_date, "start_date")
+            end = min(today, start + timedelta(days=clamped_days - 1))
+        elif end_date:
+            end = _parse_date(end_date, "end_date")
+            start = end - timedelta(days=clamped_days - 1)
+        else:
+            end = today
+            start = end - timedelta(days=clamped_days - 1)
+        if start > end:
+            raise GarminProviderError("start_date must be on or before end_date.", code="invalid_argument")
+        if (end - start).days + 1 > max_days:
+            raise GarminProviderError(f"Date range cannot exceed {max_days} days.", code="invalid_argument")
+        return start, end
+
+    async def _fetch_workouts_range(
+        self,
+        account: str,
+        provider: GarminProvider,
+        start_s: str,
+        end_s: str,
+        activity_type: str | None = None,
+        *,
+        limit: int = 50,
+        refresh: bool = False,
+    ) -> tuple[list[WorkoutSummary], bool]:
+        """拉取指定区间的训练列表，支持自动翻页、缓存与截断检测。"""
+        limit = max(1, min(int(limit), 200))
+        key = f"workouts:{start_s}:{end_s}:{activity_type or ''}:{limit}"
+        # 兼容默认 limit=50 的旧缓存 Key
+        legacy_key = f"workouts:{start_s}:{end_s}:{activity_type or ''}"
+        if not refresh:
+            cached = self.cache.get(account, key)
+            if cached is None and limit == 50:
+                cached = self.cache.get(account, legacy_key)
+            if isinstance(cached, dict) and isinstance(cached.get("rows"), list):
+                workouts = [normalize_workout(row, timezone_name=self.settings.timezone) for row in cached["rows"]]
+                return workouts, bool(cached.get("truncated", False))
+            if isinstance(cached, list):
+                workouts = [normalize_workout(row, timezone_name=self.settings.timezone) for row in cached]
+                return workouts, len(workouts) >= limit
+
+        supports_offset = _supports_start_offset(provider)
+        collected: list[Any] = []
+        offset = 0
+        truncated = False
+
+        while len(collected) < limit:
+            page_size = min(50, limit - len(collected))
+            if offset == 0:
+                raw = await provider.search_activities(start_s, end_s, activity_type, limit=page_size)
+            elif supports_offset:
+                raw = await provider.search_activities(start_s, end_s, activity_type, limit=page_size, start=offset)  # type: ignore[call-arg]
+            else:
+                truncated = True
+                break
+            rows = raw if isinstance(raw, list) else (raw.get("activities") if isinstance(raw, dict) else [])
+            if not isinstance(rows, list) or not rows:
+                break
+            collected.extend(rows)
+            if len(rows) < page_size:
+                break
+            offset += len(rows)
+            if len(collected) >= limit:
+                truncated = True
+                break
+            if not supports_offset:
+                truncated = True
+                break
+
+        collected = collected[:limit]
+        self.cache.set(account, key, {"rows": collected, "truncated": truncated}, end_date=end_s)
+        workouts = [normalize_workout(row, timezone_name=self.settings.timezone) for row in collected]
+        return workouts, truncated
+
+    async def _recent_workouts_for_readiness(
+        self,
+        account: str,
+        provider: GarminProvider,
+        end: date,
+        *,
+        refresh: bool = False,
+    ) -> list[WorkoutSummary]:
+        """获取近 3 天训练记录供 readiness 48h 负荷评估，优先命中缓存并容错降级。"""
+        start_3d = (end - timedelta(days=2)).isoformat()
+        end_s = end.isoformat()
+        if not refresh:
+            for window in (3, 7, 14):
+                w_start = (end - timedelta(days=window - 1)).isoformat()
+                for candidate_key in (f"workouts:{w_start}:{end_s}::50", f"workouts:{w_start}:{end_s}:"):
+                    cached = self.cache.get(account, candidate_key)
+                    rows = (
+                        cached["rows"]
+                        if isinstance(cached, dict) and isinstance(cached.get("rows"), list)
+                        else (cached if isinstance(cached, list) else None)
+                    )
+                    if rows is not None:
+                        return [normalize_workout(row, timezone_name=self.settings.timezone) for row in rows]
+        try:
+            workouts, _ = await self._fetch_workouts_range(
+                account,
+                provider,
+                start_3d,
+                end_s,
+                None,
+                limit=20,
+                refresh=refresh,
+            )
+            return workouts
+        except Exception:  # noqa: BLE001 - 近期活动查询失败不影响健康概览主流程
+            logger.warning("Failed to fetch recent 48h workouts for readiness calculation.", exc_info=True)
+            return []
+
+    async def health_overview(
+        self,
+        days: int = 7,
+        account: str | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        refresh: bool = False,
+    ) -> dict[str, Any]:
+        start, end = self._resolve_date_range(days=days, start_date=start_date, end_date=end_date, max_days=90)
         start_s, end_s = start.isoformat(), end.isoformat()
-        dailies = await self._cached(name, f"dailies:{start_s}:{end_s}", end_s, lambda: provider.get_daily_summaries(start_s, end_s))
-        sleeps = await self._cached(name, f"sleeps:{start_s}:{end_s}", end_s, lambda: provider.get_sleep_summaries(start_s, end_s))
-        hrvs = await self._cached(name, f"hrv:{start_s}:{end_s}", end_s, lambda: provider.get_hrv_summaries(start_s, end_s))
+        span_days = (end - start).days + 1
+        name, provider = self.provider_for(account)
+
+        # 将请求窗口与 14 天基线前段放入同一轮并发拉取，兼顾单轮延迟与缓存复用
+        baseline_start = min(start, end - timedelta(days=13))
+        need_prior = baseline_start < start
+        prior_end = start - timedelta(days=1)
+
+        async def _empty_range() -> tuple[list[Any], list[str]]:
+            return [], []
+
+        async def _safe_prior(namespace: str, fetcher) -> tuple[list[Any], list[str]]:
+            try:
+                # 基线历史前段优先复用单日缓存，且异常时优雅降级不阻断主查询
+                return await self._fetch_daily_range(
+                    name,
+                    namespace,
+                    baseline_start,
+                    prior_end,
+                    fetcher,
+                    refresh=False,
+                    allow_not_found=True,
+                )
+            except Exception:  # noqa: BLE001
+                logger.warning("Failed to fetch prior baseline %s for %s..%s.", namespace, baseline_start, prior_end)
+                return [], []
+
+        (
+            (req_dailies, w_daily),
+            (req_sleeps, w_sleep),
+            (req_hrvs, w_hrv),
+            (prior_dailies, _),
+            (prior_sleeps, _),
+            (prior_hrvs, _),
+            recent_workouts,
+        ) = await asyncio.gather(
+            self._fetch_daily_range(
+                name,
+                "daily",
+                start,
+                end,
+                provider.get_daily_summaries,
+                refresh=refresh,
+                allow_not_found=False,
+            ),
+            self._fetch_daily_range(
+                name,
+                "sleep",
+                start,
+                end,
+                provider.get_sleep_summaries,
+                refresh=refresh,
+                allow_not_found=True,
+            ),
+            self._fetch_daily_range(
+                name,
+                "hrv",
+                start,
+                end,
+                provider.get_hrv_summaries,
+                refresh=refresh,
+                allow_not_found=True,
+            ),
+            _safe_prior("daily", provider.get_daily_summaries) if need_prior else _empty_range(),
+            _safe_prior("sleep", provider.get_sleep_summaries) if need_prior else _empty_range(),
+            _safe_prior("hrv", provider.get_hrv_summaries) if need_prior else _empty_range(),
+            self._recent_workouts_for_readiness(name, provider, end, refresh=refresh),
+        )
+
         overview = build_overview(
             account=name,
-            days=days,
+            days=span_days,
             start_date=start_s,
             end_date=end_s,
-            dailies=dailies,
-            sleeps=sleeps,
-            hrvs=hrvs,
+            dailies=req_dailies,
+            sleeps=req_sleeps,
+            hrvs=req_hrvs,
+            timezone_name=self.settings.timezone,
         )
-        history_14d = await self._baseline_history(name, provider, start, end, overview.daily)
+
+        if need_prior:
+            prior_overview = build_overview(
+                account=name,
+                days=(prior_end - baseline_start).days + 1,
+                start_date=baseline_start.isoformat(),
+                end_date=prior_end.isoformat(),
+                dailies=prior_dailies,
+                sleeps=prior_sleeps,
+                hrvs=prior_hrvs,
+                timezone_name=self.settings.timezone,
+            )
+            by_date = {bundle.date: bundle for bundle in prior_overview.daily}
+            for bundle in overview.daily:
+                by_date[bundle.date] = bundle
+            history_14d = [by_date[d] for d in sorted(by_date)]
+        else:
+            history_14d = list(overview.daily)
+
         today_bundle: DayBundle | None = None
         for candidate in reversed(overview.daily):
             has_daily = candidate.daily is not None and any(
@@ -201,46 +513,133 @@ class GarminService:
             if has_daily or has_sleep:
                 today_bundle = candidate
                 break
-        recent_workouts = self._cached_recent_workouts(name, end)
+
         overview.readiness = compute_readiness(today_bundle, history_14d, recent_workouts)
         overview.profile = load_goal_profile(self.settings.profile_path)
+        overview.warnings = [*w_daily, *w_sleep, *w_hrv]
         return dump_model(overview)
 
-    async def daily_detail(self, day: str, account: str | None = None, include_raw: bool = False) -> dict[str, Any]:
+    async def daily_detail(
+        self,
+        day: str,
+        account: str | None = None,
+        include_raw: bool = False,
+        refresh: bool = False,
+    ) -> dict[str, Any]:
         _parse_date(day, "date")
         name, provider = self.provider_for(account)
-        daily_raw = await self._cached(name, f"daily:{day}", day, lambda: provider.get_daily_summaries(day, day))
-        sleep_raw = await self._cached(name, f"sleep:{day}", day, lambda: provider.get_sleep(day))
-        hrv_raw = await self._cached(name, f"hrvday:{day}", day, lambda: provider.get_hrv(day))
-        stress_raw = await self._cached(name, f"stress:{day}", day, lambda: provider.get_stress(day, day))
-        bb_raw = await self._cached(name, f"bb:{day}", day, lambda: provider.get_body_battery(day, day))
-        hr_raw = await self._cached(name, f"hr:{day}", day, lambda: provider.get_heart_rate(day))
+
+        # 6 路并发拉取；非核心子接口遇到 404 时降级为空并附加 warnings
+        (
+            (daily_raw, w_daily),
+            (sleep_raw, w_sleep),
+            (hrv_raw, w_hrv),
+            (stress_raw, w_stress),
+            (bb_raw, w_bb),
+            (hr_raw, w_hr),
+        ) = await asyncio.gather(
+            self._cached(
+                name,
+                f"day:daily:{day}",
+                day,
+                lambda: provider.get_daily_summaries(day, day),
+                refresh=refresh,
+                allow_not_found=False,
+                label="daily",
+            ),
+            self._cached(
+                name,
+                f"sleep:{day}",
+                day,
+                lambda: provider.get_sleep(day),
+                refresh=refresh,
+                allow_not_found=True,
+                label="sleep",
+            ),
+            self._cached(
+                name,
+                f"hrvday:{day}",
+                day,
+                lambda: provider.get_hrv(day),
+                refresh=refresh,
+                allow_not_found=True,
+                label="hrv",
+            ),
+            self._cached(
+                name,
+                f"stress:{day}",
+                day,
+                lambda: provider.get_stress(day, day),
+                refresh=refresh,
+                allow_not_found=True,
+                label="stress",
+            ),
+            self._cached(
+                name,
+                f"bb:{day}",
+                day,
+                lambda: provider.get_body_battery(day, day),
+                refresh=refresh,
+                allow_not_found=True,
+                label="body_battery",
+            ),
+            self._cached(
+                name,
+                f"hr:{day}",
+                day,
+                lambda: provider.get_heart_rate(day),
+                refresh=refresh,
+                allow_not_found=True,
+                label="heart_rate",
+            ),
+        )
+
         daily = normalize_daily(daily_raw, day)
-        if daily.hrv_ms is None:
+
+        if hrv_raw is not None:
             hrv_daily = normalize_daily(hrv_raw, day)
-            daily.hrv_ms = hrv_daily.hrv_ms
-            daily.hrv_status = daily.hrv_status or hrv_daily.hrv_status
-        if daily.avg_stress is None or daily.max_stress is None:
+            if daily.hrv_ms is None:
+                daily.hrv_ms = hrv_daily.hrv_ms
+            if daily.hrv_status is None:
+                daily.hrv_status = hrv_daily.hrv_status
+
+        if stress_raw is not None:
             stress_daily = normalize_daily(stress_raw, day)
             if daily.avg_stress is None:
                 daily.avg_stress = stress_daily.avg_stress
             if daily.max_stress is None:
                 daily.max_stress = stress_daily.max_stress
-        if daily.body_battery_high is None:
+
+        # 逐字段用 is None 判断回填，防止合法 0 值（如 body_battery_charged=0）被错误覆盖
+        if bb_raw is not None:
             bb = normalize_daily(bb_raw, day)
-            daily.body_battery_high = bb.body_battery_high
-            daily.body_battery_low = daily.body_battery_low or bb.body_battery_low
-            daily.body_battery_latest = daily.body_battery_latest or bb.body_battery_latest
-            daily.body_battery_charged = daily.body_battery_charged or bb.body_battery_charged
-            daily.body_battery_drained = daily.body_battery_drained or bb.body_battery_drained
-        sleep = normalize_sleep(sleep_raw, day)
+            if daily.body_battery_high is None:
+                daily.body_battery_high = bb.body_battery_high
+            if daily.body_battery_low is None:
+                daily.body_battery_low = bb.body_battery_low
+            if daily.body_battery_latest is None:
+                daily.body_battery_latest = bb.body_battery_latest
+            if daily.body_battery_charged is None:
+                daily.body_battery_charged = bb.body_battery_charged
+            if daily.body_battery_drained is None:
+                daily.body_battery_drained = bb.body_battery_drained
+
+        resting_hr_from_hr = normalize_daily(hr_raw, day).resting_hr if hr_raw is not None else None
+        if daily.resting_hr is None and resting_hr_from_hr is not None:
+            daily.resting_hr = resting_hr_from_hr
+
+        sleep = normalize_sleep(sleep_raw, day, timezone_name=self.settings.timezone)
+        warnings = [w for w in (w_daily, w_sleep, w_hrv, w_stress, w_bb, w_hr) if w]
+
         result: dict[str, Any] = {
             "account": name,
             "date": day,
             "daily": dump_model(daily),
             "sleep": dump_model(sleep),
-            "resting_hr_from_hr": normalize_daily(hr_raw, day).resting_hr,
+            "resting_hr_from_hr": resting_hr_from_hr,
         }
+        if warnings:
+            result["warnings"] = warnings
         if include_raw:
             result["raw"] = compact_payload(
                 {
@@ -259,24 +658,33 @@ class GarminService:
         days: int = 14,
         activity_type: str | None = None,
         account: str | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        limit: int = 50,
+        refresh: bool = False,
     ) -> dict[str, Any]:
-        days = max(1, min(int(days), 180))
-        name, provider = self.provider_for(account)
-        end = _today(self.settings.timezone)
-        start = end - timedelta(days=days - 1)
+        start, end = self._resolve_date_range(days=days, start_date=start_date, end_date=end_date, max_days=180)
         start_s, end_s = start.isoformat(), end.isoformat()
-        key = f"workouts:{start_s}:{end_s}:{activity_type or ''}"
-        raw = await self._cached(
+        name, provider = self.provider_for(account)
+        workouts, truncated = await self._fetch_workouts_range(
             name,
-            key,
+            provider,
+            start_s,
             end_s,
-            lambda: provider.search_activities(start_s, end_s, activity_type),
+            activity_type,
+            limit=limit,
+            refresh=refresh,
         )
-        rows = raw if isinstance(raw, list) else (raw.get("activities") if isinstance(raw, dict) else [])
-        if not isinstance(rows, list):
-            rows = []
-        workouts = [dump_model(normalize_workout(row)) for row in rows]
-        return {"account": name, "start_date": start_s, "end_date": end_s, "count": len(workouts), "workouts": workouts}
+        payload: dict[str, Any] = {
+            "account": name,
+            "start_date": start_s,
+            "end_date": end_s,
+            "count": len(workouts),
+            "workouts": [dump_model(item) for item in workouts],
+        }
+        if truncated:
+            payload["truncated"] = True
+        return payload
 
     async def workout_detail(
         self,
@@ -284,34 +692,76 @@ class GarminService:
         account: str | None = None,
         include_splits: bool = True,
         include_fit: bool = False,
+        refresh: bool = False,
     ) -> dict[str, Any]:
         if not str(activity_id).strip():
             raise GarminProviderError("activity_id is required.", code="invalid_argument")
+        aid = str(activity_id).strip()
         name, provider = self.provider_for(account)
-        raw = await self._cached(name, f"activity:{activity_id}", None, lambda: provider.get_activity(str(activity_id)))
-        workout = normalize_workout(raw)
-        # Past activities are stable; if the workout started before today, keep it permanently.
+        raw, _ = await self._cached(
+            name,
+            f"activity:{aid}",
+            None,
+            lambda: provider.get_activity(aid),
+            refresh=refresh,
+        )
+        workout = normalize_workout(raw, timezone_name=self.settings.timezone)
         start_day = (workout.start_time or "")[:10] or None
         if start_day:
-            self.cache.set(name, f"activity:{activity_id}", raw, end_date=start_day)
+            self.cache.set(name, f"activity:{aid}", raw, end_date=start_day)
+
         result: dict[str, Any] = {"account": name, "workout": dump_model(workout)}
+        warnings: list[str] = []
+
+        tasks: list[Any] = []
         if include_splits:
-            splits = await self._cached(
-                name,
-                f"splits:{activity_id}",
-                start_day,
-                lambda: provider.get_activity_splits(str(activity_id)),
+            tasks.append(
+                self._cached(
+                    name,
+                    f"splits:{aid}",
+                    start_day,
+                    lambda: provider.get_activity_splits(aid),
+                    refresh=refresh,
+                    allow_not_found=True,
+                    label="splits",
+                )
             )
-            result["splits"] = compact_payload(splits)
         if include_fit:
-            try:
-                fit_summary = await self._fit_summary(name, provider, str(activity_id), start_day)
-            except GarminProviderError as exc:
-                result["fit"] = exc.as_dict()
-            else:
-                result["fit"] = fit_summary
-                apply_fit_to_workout(result["workout"], fit_summary)
+            tasks.append(self._fit_summary_safe(name, provider, aid, start_day, refresh=refresh))
+
+        if tasks:
+            done = await asyncio.gather(*tasks)
+            idx = 0
+            if include_splits:
+                splits, w_splits = done[idx]
+                idx += 1
+                if w_splits:
+                    warnings.append(w_splits)
+                elif splits is not None:
+                    result["splits"] = compact_payload(splits)
+            if include_fit:
+                fit_res = done[idx]
+                result["fit"] = fit_res
+                if isinstance(fit_res, dict) and "error" not in fit_res:
+                    apply_fit_to_workout(result["workout"], fit_res)
+
+        if warnings:
+            result["warnings"] = warnings
         return compact_payload(result)
+
+    async def _fit_summary_safe(
+        self,
+        account: str,
+        provider: GarminProvider,
+        activity_id: str,
+        end_date: str | None,
+        *,
+        refresh: bool = False,
+    ) -> dict[str, Any]:
+        try:
+            return await self._fit_summary(account, provider, activity_id, end_date, refresh=refresh)
+        except GarminProviderError as exc:
+            return exc.as_dict()
 
     async def _fit_summary(
         self,
@@ -319,12 +769,15 @@ class GarminService:
         provider: GarminProvider,
         activity_id: str,
         end_date: str | None,
+        *,
+        refresh: bool = False,
     ) -> dict[str, Any]:
-        """Download and parse a FIT summary once, then keep only the compact fields."""
+        """下载并在内存中解析 FIT 摘要后仅缓存紧凑字段。"""
         key = f"fit:{activity_id}"
-        cached = self.cache.get(account, key)
-        if isinstance(cached, dict):
-            return cached
+        if not refresh:
+            cached = self.cache.get(account, key)
+            if isinstance(cached, dict):
+                return cached
         payload = await provider.download_activity_file(activity_id)
         if not isinstance(payload, (bytes, bytearray)):
             raise GarminProviderError(
@@ -336,19 +789,48 @@ class GarminService:
         self.cache.set(account, key, summary, end_date=end_date)
         return summary
 
-    async def _period_bundle(self, name: str, provider: GarminProvider, start_s: str, end_s: str):
-        dailies = await self._cached(name, f"dailies:{start_s}:{end_s}", end_s, lambda: provider.get_daily_summaries(start_s, end_s))
-        sleeps = await self._cached(name, f"sleeps:{start_s}:{end_s}", end_s, lambda: provider.get_sleep_summaries(start_s, end_s))
-        hrvs = await self._cached(name, f"hrv:{start_s}:{end_s}", end_s, lambda: provider.get_hrv_summaries(start_s, end_s))
-        workouts_raw = await self._cached(
-            name,
-            f"workouts:{start_s}:{end_s}:",
-            end_s,
-            lambda: provider.search_activities(start_s, end_s, None),
-        )
+    async def _period_bundle(
+        self,
+        name: str,
+        provider: GarminProvider,
+        start_s: str,
+        end_s: str,
+        *,
+        refresh: bool = False,
+    ):
         start = _parse_date(start_s, "start")
         end = _parse_date(end_s, "end")
         days = (end - start).days + 1
+        (dailies, w_daily), (sleeps, w_sleep), (hrvs, w_hrv), (workouts, _truncated) = await asyncio.gather(
+            self._fetch_daily_range(
+                name,
+                "daily",
+                start,
+                end,
+                provider.get_daily_summaries,
+                refresh=refresh,
+                allow_not_found=False,
+            ),
+            self._fetch_daily_range(
+                name,
+                "sleep",
+                start,
+                end,
+                provider.get_sleep_summaries,
+                refresh=refresh,
+                allow_not_found=True,
+            ),
+            self._fetch_daily_range(
+                name,
+                "hrv",
+                start,
+                end,
+                provider.get_hrv_summaries,
+                refresh=refresh,
+                allow_not_found=True,
+            ),
+            self._fetch_workouts_range(name, provider, start_s, end_s, None, limit=100, refresh=refresh),
+        )
         overview = build_overview(
             account=name,
             days=days,
@@ -357,11 +839,11 @@ class GarminService:
             dailies=dailies,
             sleeps=sleeps,
             hrvs=hrvs,
+            timezone_name=self.settings.timezone,
         )
-        rows = workouts_raw if isinstance(workouts_raw, list) else []
-        workouts = [normalize_workout(row) for row in rows]
         review = training_review_for_period(overview, workouts)
-        return summarize_period(overview, workouts), review
+        warnings = [*w_daily, *w_sleep, *w_hrv]
+        return summarize_period(overview, workouts), review, warnings
 
     async def compare(
         self,
@@ -370,14 +852,17 @@ class GarminService:
         start_b: str,
         end_b: str,
         account: str | None = None,
+        refresh: bool = False,
     ) -> dict[str, Any]:
         for label, value in (("start_a", start_a), ("end_a", end_a), ("start_b", start_b), ("end_b", end_b)):
             _parse_date(value, label)
         if start_a > end_a or start_b > end_b:
             raise GarminProviderError("Each period start must be on or before its end.", code="invalid_argument")
         name, provider = self.provider_for(account)
-        summary_a, training_a = await self._period_bundle(name, provider, start_a, end_a)
-        summary_b, training_b = await self._period_bundle(name, provider, start_b, end_b)
+        (summary_a, training_a, w_a), (summary_b, training_b, w_b) = await asyncio.gather(
+            self._period_bundle(name, provider, start_a, end_a, refresh=refresh),
+            self._period_bundle(name, provider, start_b, end_b, refresh=refresh),
+        )
         comparison = compare_period_summaries(
             account=name,
             start_a=start_a,
@@ -388,17 +873,30 @@ class GarminService:
             summary_b=summary_b,
             training_a=training_a,
             training_b=training_b,
+            warnings=[*w_a, *w_b],
         )
         return dump_model(comparison)
 
-    async def accounts(self) -> dict[str, Any]:
+    async def accounts(self, *, probe: bool = False) -> dict[str, Any]:
+        configs = self.settings.accounts()
+        probe_results: dict[str, str] = {}
+        if probe:
+            targets = [item for item in configs if item.configured and item.name in self._providers]
+            if targets:
+                outcomes = await asyncio.gather(
+                    *(self._providers[item.name].probe_auth() for item in targets),
+                    return_exceptions=True,
+                )
+                for item, outcome in zip(targets, outcomes, strict=True):
+                    probe_results[item.name] = outcome if isinstance(outcome, str) else "error"
+
         statuses: list[dict[str, Any]] = []
-        for item in self.settings.accounts():
-            provider = self._providers.get(item.name)
-            auth = "not_configured"
-            if item.configured and provider is not None:
-                auth = "configured"
-            elif item.configured:
+        for item in configs:
+            if not item.configured:
+                auth = "not_configured"
+            elif probe and item.name in probe_results:
+                auth = probe_results[item.name]
+            else:
                 auth = "configured"
             status = AccountStatus(
                 account=item.name,
@@ -410,7 +908,11 @@ class GarminService:
                 detail=item.detail,
             )
             statuses.append(dump_model(status))
-        return {"default_account": self.settings.default_account, "accounts": statuses}
+        return {
+            "server_version": __version__,
+            "default_account": self.settings.default_account,
+            "accounts": statuses,
+        }
 
 
 _service: GarminService | None = None
@@ -428,64 +930,94 @@ def set_service(service: GarminService | None) -> None:
     _service = service
 
 
+def _shutdown_service() -> None:
+    if _service is None:
+        return
+    try:
+        _service.cache.close()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+atexit.register(_shutdown_service)
+
+
 async def _safe(coro) -> dict[str, Any]:
     try:
         return await coro
     except GarminProviderError as exc:
         return exc.as_dict()
     except Exception:
+        logger.exception("Unhandled error while reading Garmin data.")
         return {"error": "Unexpected server error while reading Garmin data.", "code": "internal_error"}
 
 
-@mcp.tool()
-async def get_health_overview(days: int = 7, account: str | None = None) -> dict[str, Any]:
-    """Compact multi-day health summary: sleep, resting HR, HRV, stress, Body Battery, steps."""
-    return await _safe(get_service().health_overview(days, account))
+@mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
+async def get_health_overview(
+    days: int = 7,
+    account: str | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    refresh: bool = False,
+) -> dict[str, Any]:
+    """Compact multi-day health summary with 14-day baseline readiness, sleep need, resting HR, HRV, stress, Body Battery, steps."""
+    return await _safe(get_service().health_overview(days, account, start_date, end_date, refresh))
 
 
-@mcp.tool()
-async def get_daily_detail(date: str, account: str | None = None, include_raw: bool = False) -> dict[str, Any]:
-    """Single-day breakdown. Set include_raw=true only when a sanitized raw payload is needed."""
-    return await _safe(get_service().daily_detail(date, account, include_raw))
+@mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
+async def get_daily_detail(
+    date: str,
+    account: str | None = None,
+    include_raw: bool = False,
+    refresh: bool = False,
+) -> dict[str, Any]:
+    """Single-day breakdown (sleep stages/need, respiration, intensity minutes, stress, Body Battery, HR, HRV). Set include_raw=true only when needed."""
+    return await _safe(get_service().daily_detail(date, account, include_raw, refresh))
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
 async def list_workouts(
     days: int = 14,
     activity_type: str | None = None,
     account: str | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    limit: int = 50,
+    refresh: bool = False,
 ) -> dict[str, Any]:
-    """Compact workout list: time (UTC+8), type, duration, distance_km, pace, avg HR, calories."""
-    return await _safe(get_service().list_workouts(days, activity_type, account))
+    """Compact workout list: local time, type, duration, distance_km, pace, avg HR, calories. Supports custom date range, pagination up to limit=200, and refresh."""
+    return await _safe(get_service().list_workouts(days, activity_type, account, start_date, end_date, limit, refresh))
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
 async def get_workout_detail(
     activity_id: str,
     account: str | None = None,
     include_splits: bool = True,
     include_fit: bool = False,
+    refresh: bool = False,
 ) -> dict[str, Any]:
     """On-demand detail for one workout. include_fit adds an in-memory FIT summary."""
-    return await _safe(get_service().workout_detail(activity_id, account, include_splits, include_fit))
+    return await _safe(get_service().workout_detail(activity_id, account, include_splits, include_fit, refresh))
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
 async def compare_periods(
     start_a: str,
     end_a: str,
     start_b: str,
     end_b: str,
     account: str | None = None,
+    refresh: bool = False,
 ) -> dict[str, Any]:
     """Compare two date ranges for sleep, HRV, resting HR, steps, workout volume, and training load."""
-    return await _safe(get_service().compare(start_a, end_a, start_b, end_b, account))
+    return await _safe(get_service().compare(start_a, end_a, start_b, end_b, account, refresh))
 
 
-@mcp.tool()
-async def list_accounts() -> dict[str, Any]:
-    """List configured accounts (global, cn) and cache health without exposing secrets."""
-    return await _safe(get_service().accounts())
+@mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
+async def list_accounts(probe: bool = False) -> dict[str, Any]:
+    """List configured accounts (global, cn), server version, and cache health without exposing secrets. Set probe=true to live-check auth."""
+    return await _safe(get_service().accounts(probe=probe))
 
 
 def _profile_prompt_context() -> str:
@@ -563,36 +1095,76 @@ def recovery_check(days: int = 7, account: str | None = None) -> str:
 
 
 class BearerAuthMiddleware:
-    """Reject streamable-http requests that do not present the configured Bearer token."""
+    """保护 streamable-http 端点：校验 Bearer Token、提供 /healthz 探针与基础速率限制。"""
 
-    def __init__(self, app: Any, token: str) -> None:
+    def __init__(
+        self,
+        app: Any,
+        token: str,
+        *,
+        rate_limit_per_minute: int = 120,
+        clock: Any = time.monotonic,
+    ) -> None:
         self.app = app
         self.token = token
+        self.rate_limit_per_minute = max(1, int(rate_limit_per_minute))
+        self._clock = clock
+        self._buckets: dict[str, deque[float]] = {}
+
+    async def _send_json(self, send: Any, status: int, body: bytes) -> None:
+        await send(
+            {
+                "type": "http.response.start",
+                "status": status,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(body)).encode()),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": body})
+
+    def _check_rate_limit(self, client_key: str) -> bool:
+        now = float(self._clock())
+        window = self._buckets.setdefault(client_key, deque())
+        cutoff = now - 60.0
+        while window and window[0] <= cutoff:
+            window.popleft()
+        if len(window) >= self.rate_limit_per_minute:
+            return False
+        window.append(now)
+        return True
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
+
+        path = scope.get("path", "")
+        method = str(scope.get("method", "GET")).upper()
+        if path == "/healthz" and method == "GET":
+            body = f'{{"status":"ok","version":"{__version__}"}}'.encode()
+            await self._send_json(send, 200, body)
+            return
+
+        client_info = scope.get("client")
+        client_ip = str(client_info[0]) if client_info else "unknown"
+        if not self._check_rate_limit(client_ip):
+            await self._send_json(send, 429, b'{"error":"rate_limited"}')
+            return
+
         headers = {k.decode("latin1").lower(): v.decode("latin1") for k, v in scope.get("headers", [])}
         presented = headers.get("authorization", "")
         expected = f"Bearer {self.token}"
         if not hmac.compare_digest(presented, expected):
-            body = b'{"error":"unauthorized"}'
-            await send(
-                {
-                    "type": "http.response.start",
-                    "status": 401,
-                    "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())],
-                }
-            )
-            await send({"type": "http.response.body", "body": body})
+            await self._send_json(send, 401, b'{"error":"unauthorized"}')
             return
         await self.app(scope, receive, send)
 
 
-def build_http_app(token: str) -> Any:
+def build_http_app(token: str, *, rate_limit_per_minute: int = 120) -> Any:
     app = mcp.http_app(transport="streamable-http")
-    return BearerAuthMiddleware(app, token)
+    return BearerAuthMiddleware(app, token, rate_limit_per_minute=rate_limit_per_minute)
 
 
 def main() -> None:

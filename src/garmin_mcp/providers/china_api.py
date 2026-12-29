@@ -1,8 +1,9 @@
-"""China-region adapter using garminconnect>=0.3 with is_cn=True."""
+"""中国区 Garmin Connect 回退适配器（基于 garminconnect>=0.3 is_cn=True，带并发限流与 429 退避）。"""
 
 from __future__ import annotations
 
 import asyncio
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Callable
 
@@ -33,6 +34,8 @@ class ChinaGarminProvider(GarminProvider):
         token_path: str | Path,
         *,
         client_factory: Callable[..., Any] | None = None,
+        max_concurrency: int = 2,
+        rate_limit_backoff_seconds: float = 1.0,
     ) -> None:
         self._email = email
         self._password = password
@@ -40,6 +43,8 @@ class ChinaGarminProvider(GarminProvider):
         self._client_factory = client_factory
         self._client: Any | None = None
         self._lock = asyncio.Lock()
+        self._sem = asyncio.Semaphore(max(1, int(max_concurrency)))
+        self._backoff = max(0.0, float(rate_limit_backoff_seconds))
 
     def _map_error(self, exc: BaseException) -> GarminProviderError:
         name = type(exc).__name__
@@ -54,6 +59,12 @@ class ChinaGarminProvider(GarminProvider):
             return GarminProviderError(
                 "China Garmin login expired or was rejected. Delete the saved token file and log in again with GARMIN_CN_EMAIL and GARMIN_CN_PASSWORD.",
                 code="auth_expired",
+                account="cn",
+            )
+        if "404" in text or "not found" in text:
+            return GarminProviderError(
+                "China Garmin account returned no data for the requested date.",
+                code="not_found",
                 account="cn",
             )
         if isinstance(exc, GarminProviderError):
@@ -84,7 +95,7 @@ class ChinaGarminProvider(GarminProvider):
         )
         try:
             status, _state = client.login(str(self._token_path))
-        except Exception as exc:  # noqa: BLE001 - mapped to semantic errors
+        except Exception as exc:  # noqa: BLE001 - 映射为语义错误
             raise self._map_error(exc) from exc
         if status == "needs_mfa":
             raise GarminProviderError(
@@ -105,38 +116,39 @@ class ChinaGarminProvider(GarminProvider):
                 code="unsupported",
                 account="cn",
             )
-        try:
-            return await asyncio.to_thread(func, *args, **kwargs)
-        except Exception as exc:  # noqa: BLE001
-            raise self._map_error(exc) from exc
+        for attempt in range(2):
+            try:
+                async with self._sem:
+                    return await asyncio.to_thread(func, *args, **kwargs)
+            except Exception as exc:  # noqa: BLE001
+                mapped = self._map_error(exc)
+                if mapped.code == "rate_limited" and attempt == 0 and self._backoff > 0:
+                    await asyncio.sleep(self._backoff)
+                    continue
+                raise mapped from exc
+        raise GarminProviderError("China Garmin request failed.", code="upstream_error", account="cn")
 
-    async def get_daily_summaries(self, start_date: str, end_date: str) -> Any:
-        # garminconnect exposes per-day summaries; collect the inclusive range.
-        from datetime import date, timedelta
-
+    async def _collect_by_day(self, method: str, start_date: str, end_date: str) -> list[Any]:
+        """受限并发按天拉取区间数据（配合外层单日缓存显著降低 N+1 限流风险）。"""
         start = date.fromisoformat(start_date)
         end = date.fromisoformat(end_date)
-        rows = []
+        days: list[str] = []
         cursor = start
         while cursor <= end:
-            rows.append(await self._call("get_user_summary", cursor.isoformat()))
+            days.append(cursor.isoformat())
             cursor += timedelta(days=1)
-        return rows
+        if not days:
+            return []
+        return list(await asyncio.gather(*(self._call(method, day) for day in days)))
+
+    async def get_daily_summaries(self, start_date: str, end_date: str) -> Any:
+        return await self._collect_by_day("get_user_summary", start_date, end_date)
 
     async def get_sleep(self, calendar_date: str) -> Any:
         return await self._call("get_sleep_data", calendar_date)
 
     async def get_sleep_summaries(self, start_date: str, end_date: str) -> Any:
-        from datetime import date, timedelta
-
-        start = date.fromisoformat(start_date)
-        end = date.fromisoformat(end_date)
-        rows = []
-        cursor = start
-        while cursor <= end:
-            rows.append(await self._call("get_sleep_data", cursor.isoformat()))
-            cursor += timedelta(days=1)
-        return rows
+        return await self._collect_by_day("get_sleep_data", start_date, end_date)
 
     async def get_hrv(self, calendar_date: str) -> Any:
         return await self._call("get_hrv_data", calendar_date)
@@ -145,16 +157,7 @@ class ChinaGarminProvider(GarminProvider):
         return await self._call("get_hrv_data_range", start_date, end_date)
 
     async def get_stress(self, start_date: str, end_date: str) -> Any:
-        from datetime import date, timedelta
-
-        start = date.fromisoformat(start_date)
-        end = date.fromisoformat(end_date)
-        rows = []
-        cursor = start
-        while cursor <= end:
-            rows.append(await self._call("get_all_day_stress", cursor.isoformat()))
-            cursor += timedelta(days=1)
-        return rows
+        return await self._collect_by_day("get_all_day_stress", start_date, end_date)
 
     async def get_body_battery(self, start_date: str, end_date: str) -> Any:
         return await self._call("get_body_battery", start_date, end_date)

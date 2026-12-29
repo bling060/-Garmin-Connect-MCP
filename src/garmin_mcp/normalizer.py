@@ -1,10 +1,10 @@
-"""Normalize Garmin payloads into compact UTC+8 summaries."""
+"""将 Garmin 原始载荷归一化为紧凑结构（支持动态时区、高价值字段提取与安全裁剪）。"""
 
 from __future__ import annotations
 
 from datetime import datetime, timezone
 from typing import Any
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from garmin_mcp.models import (
     DailySummary,
@@ -18,7 +18,9 @@ from garmin_mcp.models import (
 )
 from garmin_mcp.training import training_review_for_period
 
-HK = ZoneInfo("Asia/Hong_Kong")
+DEFAULT_TIMEZONE = "Asia/Hong_Kong"
+HK = ZoneInfo(DEFAULT_TIMEZONE)
+_MAX_STRUCTURED_LIST_ITEMS = 24
 
 _RAW_ARRAY_HINTS = (
     "sample",
@@ -37,6 +39,15 @@ _RAW_ARRAY_HINTS = (
 )
 
 
+def _zone(timezone_name: str | None = None) -> ZoneInfo:
+    if not timezone_name:
+        return HK
+    try:
+        return ZoneInfo(timezone_name)
+    except ZoneInfoNotFoundError:
+        return HK
+
+
 def strip_nulls(value: Any) -> Any:
     if isinstance(value, dict):
         cleaned = {k: strip_nulls(v) for k, v in value.items() if v is not None}
@@ -46,22 +57,42 @@ def strip_nulls(value: Any) -> Any:
     return value
 
 
-def _looks_like_series(key: str, value: Any) -> bool:
+def _is_numeric_series(value: list[Any]) -> bool:
+    """判断列表是否为未命名的高频数值/时间戳采样数组（例如 [[ts, val], ...]）。"""
+    sample = value[:5]
+    if not sample:
+        return False
+    for item in sample:
+        if isinstance(item, (int, float)):
+            continue
+        if isinstance(item, list) and item and all(isinstance(x, (int, float)) or x is None for x in item):
+            continue
+        return False
+    return True
+
+
+def _looks_like_raw_series(key: str, value: Any) -> bool:
     lowered = key.lower()
     if any(hint in lowered for hint in _RAW_ARRAY_HINTS):
         return True
-    if isinstance(value, list) and len(value) > 24:
+    if isinstance(value, list) and len(value) > _MAX_STRUCTURED_LIST_ITEMS and _is_numeric_series(value):
         return True
     return False
 
 
 def strip_raw_arrays(value: Any) -> Any:
+    """移除高频原始采样数组；对超过 24 项的业务对象列表（如分段 splits）保留前 24 项并记录截断数。"""
     if isinstance(value, dict):
-        out = {}
+        out: dict[str, Any] = {}
         for key, item in value.items():
-            if _looks_like_series(str(key), item):
+            key_s = str(key)
+            if _looks_like_raw_series(key_s, item):
                 continue
-            out[key] = strip_raw_arrays(item)
+            if isinstance(item, list) and len(item) > _MAX_STRUCTURED_LIST_ITEMS:
+                out[key_s] = [strip_raw_arrays(elem) for elem in item[:_MAX_STRUCTURED_LIST_ITEMS]]
+                out[f"{key_s}_truncated_from"] = len(item)
+                continue
+            out[key_s] = strip_raw_arrays(item)
         return out
     if isinstance(value, list):
         return [strip_raw_arrays(item) for item in value]
@@ -101,7 +132,8 @@ def _find(data: Any, *keys: str) -> Any:
     return None
 
 
-def _as_list(data: Any) -> list[Any]:
+def as_record_list(data: Any) -> list[Any]:
+    """将 Garmin 返回的列表或信封对象展开为条目列表。"""
     if data is None:
         return []
     if isinstance(data, list):
@@ -124,6 +156,10 @@ def _as_list(data: Any) -> list[Any]:
     return []
 
 
+# 保持内部名称兼容
+_as_list = as_record_list
+
+
 def _num(value: Any) -> float | None:
     if value is None or isinstance(value, bool):
         return None
@@ -138,6 +174,15 @@ def _int(value: Any) -> int | None:
     if number is None:
         return None
     return int(round(number))
+
+
+def _pct_from_ratio(value: Any) -> float | None:
+    number = _num(value)
+    if number is None:
+        return None
+    if 0.0 <= number <= 1.0:
+        return round(number * 100.0, 1)
+    return round(number, 1)
 
 
 def meters_to_km(meters: Any) -> float | None:
@@ -168,18 +213,33 @@ def pace_min_per_km(duration_seconds: Any, distance_meters: Any) -> str | None:
     return f"{minutes}:{seconds:02d}/km"
 
 
-def to_hk_iso(value: Any) -> str | None:
-    """Convert epoch seconds/ms or ISO timestamps to Asia/Hong_Kong ISO-8601."""
+def to_local_iso(
+    value: Any,
+    timezone_name: str = DEFAULT_TIMEZONE,
+    *,
+    assume_utc: bool = True,
+) -> str | None:
+    """将 epoch 秒/毫秒或 ISO 时间戳转换为指定目标时区的 ISO-8601 字符串。
+
+    assume_utc=True 表示输入为 GMT/UTC 时间；
+    assume_utc=False 表示输入已是本地墙钟时间（如 Garmin *TimestampLocal / startTimeLocal），
+    此时仅附加目标时区偏移而不重复加减时差。
+    """
     if value is None or value == "":
         return None
+    tz = _zone(timezone_name)
     if isinstance(value, (int, float)) or (isinstance(value, str) and value.isdigit()):
         number = float(value)
         if number > 10_000_000_000:
             number /= 1000.0
-        dt = datetime.fromtimestamp(number, tz=timezone.utc)
-        return dt.astimezone(HK).isoformat(timespec="seconds")
+        dt_utc = datetime.fromtimestamp(number, tz=timezone.utc)
+        if assume_utc:
+            return dt_utc.astimezone(tz).isoformat(timespec="seconds")
+        # Garmin 的 *TimestampLocal 数值本质为“本地墙钟对应的伪 epoch”，直接替换为目标时区即可还原墙钟
+        return dt_utc.replace(tzinfo=tz).isoformat(timespec="seconds")
     if isinstance(value, str):
         text = value.strip().replace("Z", "+00:00")
+        dt: datetime | None = None
         try:
             dt = datetime.fromisoformat(text)
         except ValueError:
@@ -192,20 +252,39 @@ def to_hk_iso(value: Any) -> str | None:
             if dt is None:
                 return None
         if dt.tzinfo is None:
-            # Garmin local timestamps are already wall-clock; label them as UTC+8
-            # only when the field is a GMT timestamp. Callers pass GMT fields first.
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(HK).isoformat(timespec="seconds")
+            if assume_utc:
+                dt = dt.replace(tzinfo=timezone.utc).astimezone(tz)
+            else:
+                dt = dt.replace(tzinfo=tz)
+        else:
+            dt = dt.astimezone(tz)
+        return dt.isoformat(timespec="seconds")
     return None
 
 
-def _date_of(data: Any, fallback: str | None = None) -> str | None:
+def to_hk_iso(value: Any) -> str | None:
+    """兼容旧导出：按 UTC 输入转换为 Asia/Hong_Kong ISO-8601。"""
+    return to_local_iso(value, DEFAULT_TIMEZONE, assume_utc=True)
+
+
+def extract_date_from_raw(data: Any, fallback: str | None = None) -> str | None:
+    """提取单条原始记录对应的 YYYY-MM-DD 日期，优先取顶层字段避免被 nextSleepNeed 干扰。"""
     value = _first(data, "calendarDate", "calendar_date", "date", "summaryDate")
     if not isinstance(value, str) or len(value) < 10:
+        if isinstance(data, dict):
+            for wrapper in ("dailySleepDTO", "hrvSummary"):
+                sub = data.get(wrapper)
+                if isinstance(sub, dict):
+                    candidate = _first(sub, "calendarDate", "calendar_date", "date", "summaryDate")
+                    if isinstance(candidate, str) and len(candidate) >= 10:
+                        return candidate[:10]
         value = _find(data, "calendarDate", "calendar_date", "date", "summaryDate")
     if isinstance(value, str) and len(value) >= 10:
         return value[:10]
     return fallback
+
+
+_date_of = extract_date_from_raw
 
 
 def _unwrap_single(raw: Any) -> Any:
@@ -227,6 +306,22 @@ def _section(data: Any, key: str) -> dict[str, Any]:
     return {}
 
 
+def has_daily_metrics(daily: DailySummary | None) -> bool:
+    """判断 DailySummary 是否至少包含一项除 date 之外的有效生理指标。"""
+    if daily is None:
+        return False
+    dumped = daily.compact()
+    return any(k != "date" for k in dumped)
+
+
+def has_sleep_metrics(sleep: SleepSummary | None) -> bool:
+    """判断 SleepSummary 是否至少包含一项除 date 之外的有效睡眠指标。"""
+    if sleep is None:
+        return False
+    dumped = sleep.compact()
+    return any(k != "date" for k in dumped)
+
+
 def normalize_daily(raw: Any, fallback_date: str | None = None) -> DailySummary:
     item = _unwrap_single(raw)
     hrv_summary = _section(item, "hrvSummary")
@@ -234,12 +329,16 @@ def normalize_daily(raw: Any, fallback_date: str | None = None) -> DailySummary:
 
     movement = _section(item, "movement")
     steps_block = _section(movement, "steps")
+    floors_block = _section(movement, "floorsAscended")
     calories = _section(item, "calories")
     heart_rate = _section(item, "heartRate")
     stress = _section(item, "stress")
     body_battery = _section(item, "bodyBattery")
+    intensity_minutes = _section(item, "intensityMinutes")
+    respiration = _section(item, "respiration")
+    pulse_ox = _section(item, "pulseOx")
 
-    # Prefer movement.steps.distanceInMeters so floorsAscended.distanceInMeters is never picked.
+    # 优先读取 movement.steps.distanceInMeters，避免误取 floorsAscended.distanceInMeters
     distance = _first(steps_block, "distanceInMeters")
     if distance is None:
         distance = _first(item, "totalDistanceMeters", "distanceInMeters", "wellnessDistanceMeters", "totalDistance")
@@ -256,9 +355,27 @@ def normalize_daily(raw: Any, fallback_date: str | None = None) -> DailySummary:
     if steps_raw is None:
         steps_raw = _find(item, "totalSteps")
 
+    steps_goal = _first(steps_block, "goal")
+    if steps_goal is None:
+        steps_goal = _find(item, "dailyStepGoal")
+
+    floors_raw = _first(floors_block, "value")
+    if floors_raw is None:
+        raw_floors = _first(item, "floorsAscended")
+        if not isinstance(raw_floors, dict):
+            floors_raw = raw_floors
+
     resting_hr = _first(heart_rate, "restingValue")
     if resting_hr is None:
         resting_hr = _find(item, "restingHeartRate", "restingHR")
+
+    hr_min = _first(heart_rate, "minValue")
+    if hr_min is None:
+        hr_min = _find(item, "minHeartRate")
+
+    hr_max = _first(heart_rate, "maxValue")
+    if hr_max is None:
+        hr_max = _find(item, "maxHeartRate")
 
     avg_stress = _first(stress, "avgLevel")
     if avg_stress is None:
@@ -267,6 +384,9 @@ def normalize_daily(raw: Any, fallback_date: str | None = None) -> DailySummary:
     max_stress = _first(stress, "maxLevel")
     if max_stress is None:
         max_stress = _find(item, "maxStressLevel")
+
+    stress_rest_pct = _pct_from_ratio(_first(stress, "restProportion"))
+    stress_high_pct = _pct_from_ratio(_first(stress, "highStressProportion"))
 
     bb_high = _first(body_battery, "maxValue")
     if bb_high is None:
@@ -298,7 +418,23 @@ def normalize_daily(raw: Any, fallback_date: str | None = None) -> DailySummary:
     if total_kcal is None:
         total_kcal = _find(item, "totalKilocalories", "totalCalories")
 
-    # Prefer hrvSummary fields before recursive lookup so hrvReadings[0].hrvValue cannot shadow lastNightAvg.
+    moderate_min = _first(intensity_minutes, "moderate")
+    if moderate_min is None:
+        moderate_min = _find(item, "moderateIntensityMinutes")
+
+    vigorous_min = _first(intensity_minutes, "vigorous")
+    if vigorous_min is None:
+        vigorous_min = _find(item, "vigorousIntensityMinutes")
+
+    respiration_avg = _first(respiration, "avgValue")
+    if respiration_avg is None:
+        respiration_avg = _find(item, "avgWakingRespirationValue")
+
+    spo2_avg = _first(pulse_ox, "averageSpo2", "avgSpo2", "avgValue")
+    if spo2_avg is None:
+        spo2_avg = _find(item, "averageSpo2")
+
+    # 优先读取 hrvSummary 字段，防止 hrvReadings[0].hrvValue 覆盖整夜均值
     hrv_ms = _first(hrv_summary, "lastNightAvg", "weeklyAvg")
     if hrv_ms is None:
         hrv_ms = _first(item, "lastNightAvg", "weeklyAvg", "hrvValue")
@@ -315,9 +451,15 @@ def normalize_daily(raw: Any, fallback_date: str | None = None) -> DailySummary:
     return DailySummary(
         date=day,
         steps=_int(steps_raw),
+        steps_goal=_int(steps_goal),
+        floors_ascended=_int(floors_raw),
         resting_hr=_int(resting_hr),
+        hr_min=_int(hr_min),
+        hr_max=_int(hr_max),
         avg_stress=_int(avg_stress),
         max_stress=_int(max_stress),
+        stress_rest_pct=stress_rest_pct,
+        stress_high_pct=stress_high_pct,
         body_battery_high=_int(bb_high),
         body_battery_low=_int(bb_low),
         body_battery_latest=_int(bb_latest),
@@ -326,35 +468,65 @@ def normalize_daily(raw: Any, fallback_date: str | None = None) -> DailySummary:
         distance_km=meters_to_km(distance),
         active_kcal=_num(active_kcal),
         total_kcal=_num(total_kcal),
+        moderate_intensity_min=_int(moderate_min),
+        vigorous_intensity_min=_int(vigorous_min),
+        respiration_avg=_num(respiration_avg),
+        spo2_avg=_num(spo2_avg),
         hrv_ms=_num(hrv_ms),
         hrv_status=hrv_status,
     )
 
 
-def normalize_sleep(raw: Any, fallback_date: str | None = None) -> SleepSummary:
+def normalize_sleep(
+    raw: Any,
+    fallback_date: str | None = None,
+    *,
+    timezone_name: str = DEFAULT_TIMEZONE,
+) -> SleepSummary:
     item = _unwrap_single(raw)
     dto = item.get("dailySleepDTO") if isinstance(item, dict) and isinstance(item.get("dailySleepDTO"), dict) else item
     score = _first(dto, "overallScore", "sleepScore", "score")
     if isinstance(score, dict):
         score = score.get("value")
     scores = _first(dto, "sleepScores") or _find(dto, "sleepScores")
-    if score is None and isinstance(scores, dict):
+    if not isinstance(scores, dict):
+        scores = {}
+    if score is None:
         overall = scores.get("overall")
         score = overall.get("value") if isinstance(overall, dict) else overall
     if score is None:
         score = _find(dto, "overallScore", "sleepScore", "score")
         if isinstance(score, dict):
             score = score.get("value")
-    start = _first(dto, "sleepStartTimestampGMT", "sleepStartTimestampLocal")
-    if start is None:
-        start = _find(dto, "sleepStartTimestampGMT", "sleepStartTimestampLocal")
-    end = _first(dto, "sleepEndTimestampGMT", "sleepEndTimestampLocal")
-    if end is None:
-        end = _find(dto, "sleepEndTimestampGMT", "sleepEndTimestampLocal")
+
+    deep_pct_raw = scores.get("deepPercentage")
+    deep_pct = deep_pct_raw.get("value") if isinstance(deep_pct_raw, dict) else deep_pct_raw
+    rem_pct_raw = scores.get("remPercentage")
+    rem_pct = rem_pct_raw.get("value") if isinstance(rem_pct_raw, dict) else rem_pct_raw
+
+    # 显式区分 GMT 与 Local 字段，防止仅存在 Local 时被误当成 UTC 再叠加偏移
+    start_gmt = _first(dto, "sleepStartTimestampGMT") or _find(dto, "sleepStartTimestampGMT")
+    start_local = _first(dto, "sleepStartTimestampLocal") or _find(dto, "sleepStartTimestampLocal")
+    start_iso = (
+        to_local_iso(start_gmt, timezone_name, assume_utc=True)
+        if start_gmt is not None
+        else to_local_iso(start_local, timezone_name, assume_utc=False)
+    )
+
+    end_gmt = _first(dto, "sleepEndTimestampGMT") or _find(dto, "sleepEndTimestampGMT")
+    end_local = _first(dto, "sleepEndTimestampLocal") or _find(dto, "sleepEndTimestampLocal")
+    end_iso = (
+        to_local_iso(end_gmt, timezone_name, assume_utc=True)
+        if end_gmt is not None
+        else to_local_iso(end_local, timezone_name, assume_utc=False)
+    )
 
     def _sleep_sec(*keys: str) -> Any:
         val = _first(dto, *keys)
         return val if val is not None else _find(dto, *keys)
+
+    sleep_need = _section(dto, "sleepNeed")
+    next_sleep_need = _section(dto, "nextSleepNeed")
 
     return SleepSummary(
         date=_date_of(dto, fallback_date) or "",
@@ -363,9 +535,17 @@ def normalize_sleep(raw: Any, fallback_date: str | None = None) -> SleepSummary:
         light_min=seconds_to_min(_sleep_sec("lightSleepSeconds")),
         rem_min=seconds_to_min(_sleep_sec("remSleepSeconds")),
         awake_min=seconds_to_min(_sleep_sec("awakeSleepSeconds")),
+        deep_pct=_int(deep_pct),
+        rem_pct=_int(rem_pct),
+        awake_count=_int(_first(dto, "awakeCount")),
         score=_int(score),
-        start_time=to_hk_iso(start),
-        end_time=to_hk_iso(end),
+        avg_hr=_num(_first(dto, "avgHeartRate")),
+        avg_stress=_num(_first(dto, "avgSleepStress")),
+        avg_respiration=_num(_first(dto, "averageRespirationValue")),
+        sleep_need_min=_int(_first(sleep_need, "actual")),
+        next_sleep_need_min=_int(_first(next_sleep_need, "actual")),
+        start_time=start_iso,
+        end_time=end_iso,
     )
 
 
@@ -380,7 +560,7 @@ def _activity_type(raw: Any) -> str | None:
     return None
 
 
-def normalize_workout(raw: Any) -> WorkoutSummary:
+def normalize_workout(raw: Any, *, timezone_name: str = DEFAULT_TIMEZONE) -> WorkoutSummary:
     activity_id = _first(raw, "activityId", "activity_id", "id")
     if activity_id is None:
         activity_id = _find(raw, "activityId", "activity_id", "id")
@@ -390,11 +570,11 @@ def normalize_workout(raw: Any) -> WorkoutSummary:
     start_local = _first(raw, "startTimeLocal")
     if start_local is None:
         start_local = _find(raw, "startTimeLocal")
-    start = to_hk_iso(start_gmt) if start_gmt is not None else None
-    if start is None and isinstance(start_local, str):
-        # Local wall time: keep the clock and mark UTC+8.
-        text = start_local.strip().replace(" ", "T")
-        start = text[:19] + "+08:00" if len(text) >= 19 else text
+    start = (
+        to_local_iso(start_gmt, timezone_name, assume_utc=True)
+        if start_gmt is not None
+        else to_local_iso(start_local, timezone_name, assume_utc=False)
+    )
     duration = _first(raw, "duration", "elapsedDuration", "movingDuration")
     if duration is None:
         duration = _find(raw, "duration", "elapsedDuration", "movingDuration")
@@ -460,9 +640,10 @@ def build_overview(
     dailies: Any,
     sleeps: Any,
     hrvs: Any,
+    timezone_name: str = DEFAULT_TIMEZONE,
 ) -> HealthOverview:
     daily_map = index_by_date(dailies, normalize_daily)
-    sleep_map = index_by_date(sleeps, normalize_sleep)
+    sleep_map = index_by_date(sleeps, lambda row: normalize_sleep(row, timezone_name=timezone_name))
     hrv_map = index_by_date(hrvs, lambda row: normalize_daily(row))
     dates = sorted(set(daily_map) | set(sleep_map) | set(hrv_map))
     bundles: list[DayBundle] = []
@@ -470,10 +651,23 @@ def build_overview(
         daily = daily_map.get(day) or DailySummary(date=day)
         hrv_item = hrv_map.get(day)
         if hrv_item is not None:
-            daily = merge_hrv(daily, hrv_item.model_dump())
             if daily.hrv_ms is None:
                 daily.hrv_ms = hrv_item.hrv_ms
-        bundles.append(DayBundle(date=day, daily=daily, sleep=sleep_map.get(day)))
+            if daily.hrv_status is None:
+                daily.hrv_status = hrv_item.hrv_status
+        sleep_item = sleep_map.get(day)
+        daily_valid = has_daily_metrics(daily)
+        sleep_valid = has_sleep_metrics(sleep_item)
+        # 丢弃既无日间指标也无睡眠指标的空壳幽灵日期
+        if not daily_valid and not sleep_valid:
+            continue
+        bundles.append(
+            DayBundle(
+                date=day,
+                daily=daily if daily_valid else None,
+                sleep=sleep_item if sleep_valid else None,
+            )
+        )
 
     def avg(values: list[float]) -> float | None:
         if not values:
@@ -533,6 +727,7 @@ def compare_period_summaries(
     summary_b: dict[str, float | None],
     training_a: TrainingReview | None = None,
     training_b: TrainingReview | None = None,
+    warnings: list[str] | None = None,
 ) -> PeriodComparison:
     keys = sorted(set(summary_a) | set(summary_b))
     metrics = {key: _delta(summary_a.get(key), summary_b.get(key)) for key in keys}
@@ -547,6 +742,7 @@ def compare_period_summaries(
         period_b={"start": start_b, "end": end_b},
         metrics=metrics,
         training=training,
+        warnings=list(warnings or []),
     )
 
 

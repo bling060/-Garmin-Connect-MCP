@@ -1,7 +1,4 @@
-"""Derived training-load metrics from workouts already in memory.
-
-No network calls. Resting heart rate is supplied by the caller from cached dailies.
-"""
+"""基于内存中已有训练与生理数据计算的训练负荷与每日准备度模型。"""
 
 from __future__ import annotations
 
@@ -16,6 +13,15 @@ from garmin_mcp.models import (
     WorkoutSummary,
 )
 
+_STRENGTH_TYPE_HINTS = (
+    "strength",
+    "weight",
+    "resistance",
+    "crossfit",
+    "hiit",
+    "bootcamp",
+)
+
 
 def _positive(value: float | int | str | None) -> float | None:
     if value is None or isinstance(value, bool):
@@ -27,6 +33,11 @@ def _positive(value: float | int | str | None) -> float | None:
     if number <= 0:
         return None
     return number
+
+
+def _is_strength_workout(workout: WorkoutSummary) -> bool:
+    activity_type = (workout.activity_type or "").lower()
+    return any(hint in activity_type for hint in _STRENGTH_TYPE_HINTS)
 
 
 def _workout_day(workout: WorkoutSummary) -> str | None:
@@ -55,7 +66,7 @@ def session_training_load(
     avg_hr: float | None,
     resting_hr: float | None,
 ) -> float | None:
-    """duration_min * (avg_hr / resting_hr) when both heart rates exist."""
+    """duration_min * (avg_hr / resting_hr)（需同时具备时长、均心率与静息心率）。"""
     duration = None if duration_min is None else float(duration_min)
     heart = _positive(avg_hr)
     resting = _positive(resting_hr)
@@ -70,20 +81,21 @@ def training_review(
     resting_hr: float | None = None,
     resting_hr_by_date: dict[str, float] | None = None,
 ) -> TrainingReview:
-    """Weekly (or any period) volume plus training load from cached workouts.
-
-    training_load sums duration_min * (avg_hr / resting_hr) over sessions where
-    duration and both heart rates exist. A day's resting HR wins over the
-    period average. Sessions missing either heart rate still count toward
-    distance, duration, and session_count.
-    """
+    """统计任意周期的运动容量、心率负荷，并在存在力量训练时拆分力量/有氧时长。"""
     distance = 0.0
     duration = 0.0
     load = 0.0
     loaded = False
+    strength_sessions = 0
+    strength_duration = 0.0
+
     for workout in workouts:
+        w_dur = workout.duration_min or 0.0
         distance += workout.distance_km or 0.0
-        duration += workout.duration_min or 0.0
+        duration += w_dur
+        if _is_strength_workout(workout):
+            strength_sessions += 1
+            strength_duration += w_dur
         part = session_training_load(
             workout.duration_min,
             workout.avg_hr,
@@ -92,11 +104,15 @@ def training_review(
         if part is not None:
             load += part
             loaded = True
+
     return TrainingReview(
         distance_km=round(distance, 3),
         duration_min=round(duration, 1),
         session_count=len(workouts),
         training_load=round(load, 1) if loaded else None,
+        strength_session_count=strength_sessions if strength_sessions > 0 else None,
+        strength_duration_min=round(strength_duration, 1) if strength_sessions > 0 else None,
+        cardio_duration_min=round(max(0.0, duration - strength_duration), 1) if strength_sessions > 0 else None,
     )
 
 
@@ -110,7 +126,7 @@ def resting_hr_by_date(overview: HealthOverview) -> dict[str, float]:
 
 
 def training_review_for_period(overview: HealthOverview, workouts: list[WorkoutSummary]) -> TrainingReview:
-    """Review a period from an overview and the workouts already loaded for it."""
+    """结合概览中的逐日静息心率与运动记录生成周期训练复盘。"""
     average = overview.averages.get("resting_hr")
     resting = float(average) if isinstance(average, (int, float)) and not isinstance(average, bool) else None
     return training_review(
@@ -183,16 +199,31 @@ def _recent_48h_workouts(
     return matched
 
 
+def _consecutive_short_sleep_nights(today: DayBundle, baseline: Sequence[DayBundle], threshold_min: float = 420.0) -> int:
+    """计算截至今日（含）最近连续低于阈值时长（默认 7h）的睡眠天数。"""
+    chain = [b for b in baseline if b.sleep is not None and b.sleep.duration_min is not None]
+    if today.sleep is not None and today.sleep.duration_min is not None:
+        chain.append(today)
+    chain.sort(key=lambda item: item.date)
+    streak = 0
+    for bundle in reversed(chain):
+        assert bundle.sleep is not None and bundle.sleep.duration_min is not None
+        if float(bundle.sleep.duration_min) < threshold_min:
+            streak += 1
+        else:
+            break
+    return streak
+
+
 def compute_readiness(
     today: DayBundle | None,
     history_14d: Sequence[DayBundle],
     recent_workouts: Sequence[WorkoutSummary] | None = None,
 ) -> ReadinessSummary:
-    """Score training readiness (0-100) against the user's own 14-day baseline.
+    """结合 14 天个人基线与生理底线评估今日训练准备度（0-100）。
 
-    Compares resting HR, optional HRV, sleep duration, morning/peak Body Battery,
-    average stress, and recent 48h workout load. Missing metrics (such as HRV)
-    are skipped gracefully without penalty.
+    综合评估静息心率、可选 HRV、睡眠时长与慢性睡眠债、峰值 Body Battery、
+    日间/夜间压力及近 48 小时有氧与抗阻训练负荷。缺失指标静默跳过。
     """
     baseline = _baseline_bundles(today, history_14d)
     baseline_days = len(baseline)
@@ -228,7 +259,7 @@ def compute_readiness(
     daily = today.daily
     sleep = today.sleep
 
-    # 1. Resting heart rate (lower than baseline is favorable)
+    # 1. 静息心率（相对基线越低越佳；无基线时对明显偏高的绝对值兜底）
     if daily is not None and daily.resting_hr is not None:
         rhr = float(daily.resting_hr)
         if base_rhr is not None:
@@ -245,8 +276,11 @@ def compute_readiness(
             elif delta_rhr <= -2.0:
                 score += 6
                 signals.append(f"Resting HR {delta_rhr:.1f} bpm below 14d baseline")
+        elif rhr >= 85.0:
+            score -= 12
+            signals.append(f"Elevated resting HR ({rhr:.0f} bpm, no baseline yet)")
 
-    # 2. HRV (optional; skip silently when absent)
+    # 2. HRV（可选指标，缺失时静默跳过）
     if daily is not None and daily.hrv_ms is not None:
         hrv = float(daily.hrv_ms)
         if base_hrv is not None and base_hrv > 0:
@@ -270,15 +304,17 @@ def compute_readiness(
             elif status_upper == "BALANCED":
                 score += 3
 
-    # 3. Sleep duration
+    # 3. 睡眠时长 + 慢性睡眠债 + Garmin 官方 sleepNeed 缺口
     if sleep is not None and sleep.duration_min is not None:
         sleep_min = float(sleep.duration_min)
         delta_sleep: float | None = None
         if base_sleep is not None:
             delta_sleep = round(sleep_min - base_sleep, 1)
             deltas["sleep_delta_min"] = delta_sleep
+        severe_short = False
         if sleep_min < 360:
             score -= 18
+            severe_short = True
             signals.append(f"Short sleep ({sleep_min / 60:.1f}h)")
         elif delta_sleep is not None and delta_sleep <= -60:
             score -= 10
@@ -289,7 +325,21 @@ def compute_readiness(
             score += 8
             signals.append(f"Solid sleep duration ({sleep_min / 60:.1f}h)")
 
-    # 4. Morning / peak Body Battery
+        # 防止长期慢性缺觉被自身偏低基线“洗白”
+        short_streak = _consecutive_short_sleep_nights(today, baseline, threshold_min=420.0)
+        if short_streak >= 3:
+            score -= 8
+            signals.append(f"Chronic sleep deficit ({short_streak} consecutive nights under 7h)")
+
+        if sleep.sleep_need_min is not None and not severe_short:
+            need_deficit = float(sleep.sleep_need_min) - sleep_min
+            if need_deficit >= 90.0:
+                score -= 8
+                signals.append(
+                    f"Sleep {need_deficit:.0f} min below Garmin sleep need ({sleep.sleep_need_min / 60:.1f}h)"
+                )
+
+    # 4. 清晨 / 峰值 Body Battery
     today_bb = _body_battery_metric(today)
     if today_bb is not None:
         delta_bb: float | None = None
@@ -309,7 +359,12 @@ def compute_readiness(
             score += 8
             signals.append(f"High Body Battery ({today_bb:.0f})")
 
-    # 5. Average daily stress (lower is favorable)
+    # 5. 日间压力与夜间睡眠压力（防止早间短采样低压力掩盖夜间高压恢复不佳）
+    overnight_stress = sleep.avg_stress if sleep is not None and sleep.avg_stress is not None else None
+    if overnight_stress is not None and overnight_stress >= 25.0:
+        score -= 6
+        signals.append(f"Elevated overnight sleep stress ({overnight_stress:.0f})")
+
     if daily is not None and daily.avg_stress is not None:
         stress = float(daily.avg_stress)
         delta_stress: float | None = None
@@ -325,19 +380,28 @@ def compute_readiness(
         elif stress >= 42 or (delta_stress is not None and delta_stress >= 8):
             score -= 6
             signals.append("Stress slightly above baseline")
-        elif stress <= 25 or (delta_stress is not None and delta_stress <= -8):
+        elif (stress <= 25 or (delta_stress is not None and delta_stress <= -8)) and (
+            overnight_stress is None or overnight_stress < 22.0
+        ):
             score += 5
             signals.append("Low daily stress")
 
-    # 6. Recent 48h training load fatigue check
+    # 6. 近 48 小时训练负荷检查（同时覆盖有氧负荷与抗阻/力量训练容量）
     recent = _recent_48h_workouts(today, recent_workouts)
     if recent:
         recent_min = sum(w.duration_min or 0.0 for w in recent)
         max_te = max((w.training_effect or 0.0 for w in recent), default=0.0)
+        strength_recent = [w for w in recent if _is_strength_workout(w)]
+        strength_min = sum(w.duration_min or 0.0 for w in strength_recent)
         if recent_min >= 150 or len(recent) >= 3 or (max_te >= 4.0 and recent_min >= 45):
             score -= 7
             signals.append(
                 f"Heavy recent training load ({len(recent)} sessions, {recent_min:.0f} min in last 48h)"
+            )
+        elif strength_min >= 120 or (len(strength_recent) >= 2 and strength_min >= 100):
+            score -= 6
+            signals.append(
+                f"Heavy recent strength load ({len(strength_recent)} sessions, {strength_min:.0f} min in last 48h)"
             )
 
     final_score = max(0, min(100, int(round(score))))
